@@ -21,6 +21,7 @@ const SPEECH_VOICES = [
 ];
 const CSS = `
 :host { all: initial !important; position: fixed !important; left: var(--lens-x, 12px) !important; top: var(--lens-y, 12px) !important; display: block !important; z-index: 2147483647 !important; color-scheme: light !important; }
+:host([data-mode="selection"]) .word-info { display: none !important; }
 * { box-sizing: border-box; }
 .panel { width: var(--available-width); height: var(--available-height); display: flex; flex-direction: column; overflow: hidden; background: #fbfcfa; border: 1px solid #d8e1db; border-radius: 18px; box-shadow: 0 18px 60px #132c2633, 0 2px 8px #132c2612; color: #193b33; font: 14px/1.5 system-ui, -apple-system, 'Segoe UI', sans-serif; text-align: left; direction: ltr; letter-spacing: normal; }
 button { font: inherit; cursor: pointer; border: 0; color: inherit; }
@@ -65,7 +66,7 @@ button:focus-visible, [tabindex]:focus-visible { outline: 2px solid #3c8069; out
 .explanation summary { cursor: pointer; color: #20573f; }
 .explanation textarea { display: block; width: 100%; margin-top: 8px; padding: 8px; color: inherit; font: inherit; }
 .text { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.65; color: #204b37; font-size: 16px; font-family: 'Slovolupa Map', 'Segoe UI Variable', system-ui, sans-serif; }
-.reading-ruler { position: absolute; z-index: 3; display: none; overflow: hidden; border: 1px solid #b98b52; border-radius: 3px; background: linear-gradient(100deg, #efd9ad, #e2bd80 48%, #f2dcb0); box-shadow: 0 2px 7px #5a3a1a35, inset 0 1px #fff5dc; color: #65431d; pointer-events: none; }
+.reading-ruler { position: fixed; z-index: 2147483646; display: none; overflow: hidden; border: 1px solid #b98b52; border-radius: 3px; background: linear-gradient(100deg, #efd9ad, #e2bd80 48%, #f2dcb0); box-shadow: 0 2px 7px #5a3a1a35, inset 0 1px #fff5dc; color: #65431d; pointer-events: none; }
 .reading-ruler.visible { display: block; }
 .reading-ruler svg { display: block; width: 100%; height: 100%; }
 .reading-ruler line { stroke: #765020; stroke-width: 1; shape-rendering: crispEdges; opacity: .9; }
@@ -268,6 +269,10 @@ export class Lens {
     const close = button('×', 'close', () => dialog.close(), 'Закрыть объяснение');
     let isSpeaking = false;
     let isPaused = false;
+    let simulatedReading = false;
+    let readingTimer;
+    let readingStartedAt = 0;
+    let remainingReadingMs = 0;
     let activeAudio;
     let playbackUrls = [];
     let audioSources = [];
@@ -287,6 +292,10 @@ export class Lens {
     const finish = () => {
       isSpeaking = false;
       isPaused = false;
+      simulatedReading = false;
+      clearTimeout(readingTimer);
+      readingTimer = undefined;
+      remainingReadingMs = 0;
       activeAudio?.pause();
       activeAudio = undefined;
       playbackUrls = [];
@@ -307,12 +316,13 @@ export class Lens {
       updateControls();
     };
     const updateControls = () => {
-      pause.disabled = !isSpeaking || isPaused || !activeAudio;
-      resume.disabled = !isSpeaking || !isPaused || !activeAudio;
+      pause.disabled = !isSpeaking || isPaused || (!simulatedReading && !activeAudio);
+      resume.disabled = !isSpeaking || !isPaused || (!simulatedReading && !activeAudio);
       stop.disabled = !isSpeaking;
-      previous.disabled = !isSpeaking || !playbackUrls.length || sentenceIndex === 0;
-      next.disabled = !isSpeaking || !playbackUrls.length || sentenceIndex >= playbackUrls.length - 1;
-      speechStatus.textContent = isSpeaking && playbackUrls.length ? `${sentenceIndex + 1} / ${playbackUrls.length}` : '';
+      const sentenceCount = simulatedReading ? spokenSentenceRanges.length : playbackUrls.length;
+      previous.disabled = !isSpeaking || !sentenceCount || sentenceIndex === 0;
+      next.disabled = !isSpeaking || !sentenceCount || sentenceIndex >= sentenceCount - 1;
+      speechStatus.textContent = isSpeaking && sentenceCount ? `${simulatedReading ? 'Чтение без звука · ' : ''}${sentenceIndex + 1} / ${sentenceCount}` : '';
     };
     const highlightCurrentSentence = () => {
       if (!globalThis.CSS?.highlights || typeof Highlight === 'undefined') return;
@@ -358,8 +368,36 @@ export class Lens {
         alert('Браузер не разрешил воспроизведение озвучки.');
       });
     };
+    const simulatedSentenceDuration = (index) => {
+      const words = spokenSentences[index]?.match(/[\p{L}\p{N}]+(?:[’'-][\p{L}\p{N}]+)*/gu)?.length || 1;
+      return words * 2000;
+    };
+    const showSimulatedSentence = (index, duration = simulatedSentenceDuration(index)) => {
+      if (!isSpeaking || !spokenSentenceRanges[index]) return;
+      clearTimeout(readingTimer);
+      activeAudio?.pause();
+      activeAudio = undefined;
+      simulatedReading = true;
+      sentenceIndex = index;
+      highlightCurrentSentence();
+      remainingReadingMs = duration;
+      updateControls();
+      if (isPaused) return;
+      readingStartedAt = Date.now();
+      readingTimer = setTimeout(() => {
+        if (!isSpeaking || isPaused || !simulatedReading) return;
+        if (sentenceIndex + 1 < spokenSentenceRanges.length) showSimulatedSentence(sentenceIndex + 1);
+        else finish();
+      }, duration);
+    };
     const playSentence = (nextIndex, preservePause = false) => {
-      if (!isSpeaking || !playbackUrls[nextIndex]) return;
+      if (!isSpeaking) return;
+      if (simulatedReading) {
+        isPaused = preservePause;
+        showSimulatedSentence(nextIndex);
+        return;
+      }
+      if (!playbackUrls[nextIndex]) return;
       activeAudio?.pause();
       activeAudio = undefined;
       sentenceIndex = nextIndex;
@@ -381,16 +419,37 @@ export class Lens {
         startAudio(audioSources[sentenceIndex], requestId);
       }).catch((error) => {
         if (!isSpeaking || requestId !== audioRequestId) return;
+        if (/Yandex SpeechKit отклонил ключ/iu.test(error?.message || '')) {
+          playbackUrls = [];
+          speak.textContent = 'Чтение без звука';
+          speak.disabled = true;
+          showSimulatedSentence(Math.min(sentenceIndex, Math.max(0, spokenSentenceRanges.length - 1)));
+          return;
+        }
         finish();
         alert(error?.message || 'Не удалось получить аудио для озвучки.');
       });
     };
     const pauseSpeech = () => {
+      if (simulatedReading) {
+        if (!isSpeaking || isPaused) return;
+        clearTimeout(readingTimer);
+        remainingReadingMs = Math.max(0, remainingReadingMs - (Date.now() - readingStartedAt));
+        isPaused = true;
+        updateControls();
+        return;
+      }
       activeAudio?.pause();
       isPaused = true;
       updateControls();
     };
     const resumeSpeech = () => {
+      if (simulatedReading) {
+        if (!isSpeaking || !isPaused) return;
+        isPaused = false;
+        showSimulatedSentence(sentenceIndex, remainingReadingMs || simulatedSentenceDuration(sentenceIndex));
+        return;
+      }
       if (!activeAudio) return;
       isPaused = false;
       activeAudio.play().catch(() => { isPaused = true; });
@@ -398,6 +457,10 @@ export class Lens {
     };
     const toggleSpeech = () => {
       if (!isSpeaking) return false;
+      if (simulatedReading) {
+        if (isPaused) resumeSpeech(); else pauseSpeech();
+        return true;
+      }
       // During a speed/voice change the next audio object may not exist yet.
       // Remember the requested pause so it is honoured as soon as it arrives.
       if (!activeAudio) {
@@ -450,6 +513,13 @@ export class Lens {
         playSentence(Math.min(requestedSentenceIndex, playbackUrls.length - 1), isPaused);
       }).catch((error) => {
         if (!isSpeaking || requestId !== speechRequestId) return;
+        if (/Yandex SpeechKit отклонил ключ/iu.test(error?.message || '')) {
+          playbackUrls = [];
+          speak.textContent = 'Чтение без звука';
+          speak.disabled = true;
+          showSimulatedSentence(Math.min(requestedSentenceIndex, Math.max(0, spokenSentenceRanges.length - 1)));
+          return;
+        }
         finish();
         alert(error?.message || 'Не удалось подготовить озвучку.');
       });
@@ -471,6 +541,7 @@ export class Lens {
     };
     const restartSpeech = (label) => {
       if (!isSpeaking) return;
+      if (simulatedReading) return;
       const resumeAt = playbackUrls.length ? sentenceIndex : requestedSentenceIndex;
       activeAudio?.pause();
       activeAudio = undefined;
@@ -522,7 +593,8 @@ export class Lens {
       const index = ranges.findIndex((sentence) => offset >= sentence.start && offset <= sentence.end);
       if (index < 0) return;
       event.preventDefault();
-      if (isSpeaking && playbackUrls.length) playSentence(index);
+      if (isSpeaking && simulatedReading) playSentence(index);
+      else if (isSpeaking && playbackUrls.length) playSentence(index);
       else if (isSpeaking) requestedSentenceIndex = index;
       else startSpeaking(index);
     });
@@ -539,7 +611,8 @@ export class Lens {
       const ranges = isSpeaking ? spokenSentenceRanges : speechSentenceRanges(result.textContent.trim());
       if (!ranges.length) return;
       const index = Math.max(0, Math.min(target, ranges.length - 1));
-      if (isSpeaking && playbackUrls.length) playSentence(index);
+      if (isSpeaking && simulatedReading) playSentence(index);
+      else if (isSpeaking && playbackUrls.length) playSentence(index);
       else if (isSpeaking) requestedSentenceIndex = index;
       else startSpeaking(index);
     };
@@ -586,6 +659,8 @@ export class Lens {
 
   show(result, mode, highlightWater) {
     this.explanationDialog?.close();
+    this.hideWordInfo();
+    this.host.dataset.mode = mode;
     loadMapFont();
     this.result = result;
     this.translation = result.stats.languages.join() === 'en' ? 'Подготовка перевода…' : '';
@@ -627,15 +702,7 @@ export class Lens {
     this.wordInfo.replaceChildren();
   }
   showWordInfo(word, event) {
-    this.wordInfo.textContent = `${CATEGORY_LABEL[word.dataset.category]} · основа «${word.dataset.root}» · ${word.dataset.count} повтор. в тексте`;
-    this.wordInfo.classList.add('visible');
-    const margin = 5;
-    const gap = 8;
-    const rect = this.wordInfo.getBoundingClientRect();
-    const left = Math.max(margin, Math.min(event.clientX + gap, window.innerWidth - rect.width - margin));
-    const top = Math.max(margin, Math.min(event.clientY + gap, window.innerHeight - rect.height - margin));
-    this.wordInfo.style.left = `${left}px`;
-    this.wordInfo.style.top = `${top}px`;
+    this.hideWordInfo();
   }
   position() {
     const viewport = window.visualViewport;
@@ -834,22 +901,8 @@ export class Lens {
       fragment.append(span);
     }
     text.append(fragment);
-    if (this.mode === 'selection') this.hideWordInfo();
-    else {
-      text.addEventListener('pointerover', (event) => {
-        const word = event.target.closest('.word');
-        if (word) this.showWordInfo(word, event);
-      });
-      text.addEventListener('pointermove', (event) => {
-        const word = event.target.closest('.word');
-        if (word) this.showWordInfo(word, event);
-      });
-      text.addEventListener('pointerout', (event) => {
-        const word = event.target.closest('.word');
-        if (word && !word.contains(event.relatedTarget)) this.hideWordInfo();
-      });
-    }
-    if (this.mode === 'selection') {
+    this.hideWordInfo();
+    if (this.mode === 'selection' || this.mode === 'paragraph') {
       const ruler = el('div', 'reading-ruler');
       ruler.setAttribute('aria-hidden', 'true');
       const scale = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
@@ -877,24 +930,34 @@ export class Lens {
         }
       };
       const rulerLineAt = (event) => {
-        const caret = document.caretRangeFromPoint?.(event.clientX, event.clientY);
-        const caretRect = caret && text.contains(caret.startContainer) ? Array.from(caret.getClientRects()).find((rect) => rect.height) : null;
-        if (caretRect) return caretRect;
-        const word = event.target.closest?.('.word');
-        if (!word || !text.contains(word)) return null;
-        return Array.from(word.getClientRects()).find((rect) => event.clientY >= rect.top && event.clientY <= rect.bottom) || word.getBoundingClientRect();
+        const hit = this.shadow.elementFromPoint(event.clientX, event.clientY);
+        const word = hit?.closest?.('.word') || event.target.closest?.('.word');
+        if (word && text.contains(word)) {
+          const rect = Array.from(word.getClientRects()).find((item) => event.clientY >= item.top && event.clientY <= item.bottom);
+          if (rect) return rect;
+        }
+        let nearest = null, nearestDistance = Infinity;
+        for (const candidate of text.querySelectorAll('.word')) {
+          for (const rect of candidate.getClientRects()) {
+            if (event.clientY < rect.top || event.clientY > rect.bottom) continue;
+            const distance = event.clientX < rect.left ? rect.left - event.clientX : event.clientX > rect.right ? event.clientX - rect.right : 0;
+            if (distance < nearestDistance) { nearest = rect; nearestDistance = distance; }
+          }
+        }
+        return nearest;
       };
       const showRuler = (event) => {
         if (event.pointerType && event.pointerType !== 'mouse') return;
         const line = rulerLineAt(event);
         if (!line) { ruler.classList.remove('visible'); return; }
         const textRect = text.getBoundingClientRect();
-        const bodyRect = body.getBoundingClientRect();
         const lineHeight = Number.parseFloat(getComputedStyle(text).lineHeight) || line.height || 26;
         const height = Math.max(30, Math.round(lineHeight * 2));
         const width = Math.max(1, Math.round(textRect.width));
-        ruler.style.left = `${Math.round(textRect.left - bodyRect.left + body.scrollLeft)}px`;
-        ruler.style.top = `${Math.round(line.bottom - bodyRect.top + body.scrollTop + 3)}px`;
+        const left = Math.max(4, Math.min(textRect.left, window.innerWidth - width - 4));
+        const top = Math.max(4, Math.min(line.bottom + 3, window.innerHeight - height - 4));
+        ruler.style.left = `${Math.round(left)}px`;
+        ruler.style.top = `${Math.round(top)}px`;
         ruler.style.width = `${width}px`;
         ruler.style.height = `${height}px`;
         drawRuler(width, height);
@@ -904,7 +967,7 @@ export class Lens {
       text.addEventListener('pointerleave', () => ruler.classList.remove('visible'));
       body.addEventListener('scroll', () => ruler.classList.remove('visible'), { passive: true });
     }
-    body.append(legend, text, el('p', 'hint', 'Наведите на слово: основа и число повторений. Служебные слова приглушены.'));
+    body.append(legend, text, el('p', 'hint', 'Служебные слова приглушены.'));
     if (output) body.append(el('p', 'hint', 'Жёлтая подсветка показывает соответствие в переводе, зелёная — в оригинале. Светло-жёлтым отмечены переводы соседних слов.'));
   }
   renderStats(body) {
