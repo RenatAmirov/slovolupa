@@ -253,11 +253,13 @@ export class Lens {
     this.visible = false;
     this.onSpeechToggle = null;
     this.onExplanationKey = null;
+    this.onRulerKey = null;
   }
   contains(event) { return event.composedPath().includes(this.host); }
   get explanationOpen() { return Boolean(this.explanationDialog?.open); }
   toggleSpeech() { return this.onSpeechToggle?.() || false; }
   handleExplanationKey(event) { return this.onExplanationKey?.(event) || false; }
+  handleRulerKey(key) { return this.onRulerKey?.(key) || false; }
 
   showExplanation(automatic = false) {
     if (this.explanationOpen) return;
@@ -625,6 +627,7 @@ export class Lens {
       else if (event.key === 'PageUp') body.scrollBy({ top: -body.clientHeight * .85, behavior: 'auto' });
       else if (event.key === 'PageDown') body.scrollBy({ top: body.clientHeight * .85, behavior: 'auto' });
       else if (event.key === 'ArrowUp' || event.key === 'ArrowDown') {
+        if (this.handleRulerKey(event.key)) return true;
         const lineHeight = Number.parseFloat(getComputedStyle(body).lineHeight) || 25;
         body.scrollBy({ top: event.key === 'ArrowUp' ? -lineHeight : lineHeight, behavior: 'auto' });
       } else return false;
@@ -721,6 +724,7 @@ export class Lens {
   }
   render() {
     const { stats } = this.result;
+    this.onRulerKey = null;
     this.panel.replaceChildren();
     const header = el('div', 'header');
     const logo = el('div', 'logo'); logo.setAttribute('aria-hidden', 'true');
@@ -904,6 +908,8 @@ export class Lens {
     this.hideWordInfo();
     if (this.mode === 'selection' || this.mode === 'paragraph') {
       const ruler = el('div', 'reading-ruler');
+      let pointerOnText = false;
+      let rulerLineHeight = 0;
       ruler.setAttribute('aria-hidden', 'true');
       const scale = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
       ruler.append(scale);
@@ -952,6 +958,7 @@ export class Lens {
         if (!line) { ruler.classList.remove('visible'); return; }
         const textRect = text.getBoundingClientRect();
         const lineHeight = Number.parseFloat(getComputedStyle(text).lineHeight) || line.height || 26;
+        rulerLineHeight = lineHeight;
         const height = Math.max(30, Math.round(lineHeight * 2));
         const width = Math.max(1, Math.round(textRect.width));
         const left = Math.max(4, Math.min(textRect.left, window.innerWidth - width - 4));
@@ -962,10 +969,24 @@ export class Lens {
         ruler.style.height = `${height}px`;
         drawRuler(width, height);
         ruler.classList.add('visible');
+        pointerOnText = true;
       };
       text.addEventListener('pointermove', showRuler);
-      text.addEventListener('pointerleave', () => ruler.classList.remove('visible'));
+      text.addEventListener('pointerleave', () => {
+        pointerOnText = false;
+        ruler.classList.remove('visible');
+      });
       body.addEventListener('scroll', () => ruler.classList.remove('visible'), { passive: true });
+      this.onRulerKey = (key) => {
+        if (!pointerOnText || !ruler.classList.contains('visible')) return false;
+        const currentTop = Number.parseFloat(ruler.style.top) || 0;
+        const height = ruler.getBoundingClientRect().height;
+        const delta = key === 'ArrowUp' ? -rulerLineHeight : rulerLineHeight;
+        const nextTop = Math.max(4, Math.min(currentTop + delta, window.innerHeight - height - 4));
+        if (nextTop === currentTop) return false;
+        ruler.style.top = `${Math.round(nextTop)}px`;
+        return true;
+      };
     }
     body.append(legend, text, el('p', 'hint', 'Служебные слова приглушены.'));
     if (output) body.append(el('p', 'hint', 'Жёлтая подсветка показывает соответствие в переводе, зелёная — в оригинале. Светло-жёлтым отмечены переводы соседних слов.'));
