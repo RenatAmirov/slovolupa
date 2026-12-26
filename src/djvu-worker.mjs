@@ -7,15 +7,41 @@ function getTextBlocks(page) {
   if (!text.trim()) return [];
   const bytes = new TextEncoder().encode(text);
   const offsets = new Set([0, bytes.length]);
-  let previousLine;
+  const headingEnds = new Set();
+  const columns = new Map();
+  let previousLine, lineStart, lastColumnX;
 
   // DjVu text zones store UTF-8 byte offsets. Use explicit paragraphs when
   // present and large vertical gaps when the file only has line zones.
   function visit(zone) {
     if (zone.type === 4) offsets.add(zone.textStart);
     if (zone.type === 5) {
-      if (previousLine && Math.abs(zone.y - previousLine.y) > 1.35 * Math.max(zone.height, previousLine.height)) {
-        offsets.add(zone.textStart);
+      if (!previousLine) lineStart = zone.textStart;
+      else {
+        const gap = Math.abs(zone.y - previousLine.y);
+        const height = Math.max(zone.height, previousLine.height);
+        // A DjVu line can be several zones on the same baseline. Only compare
+        // heights across lines, allowing for the smaller subheading sizes.
+        const smaller = Math.min(zone.height, previousLine.height);
+        const sizeChange = gap > height / 2 && smaller > 0 && height >= 1.1 * smaller;
+        if (gap > 1.35 * height || sizeChange) offsets.add(zone.textStart);
+        if (sizeChange && previousLine.height > zone.height) headingEnds.add(zone.textStart);
+        if (gap > height / 2) {
+          // A wrapped line aligned with the last column still belongs to that cell.
+          const continuation = columns.has(lineStart) && Math.abs(zone.x - lastColumnX) < height / 2
+            && !offsets.has(zone.textStart);
+          if (!continuation) {
+            if (columns.has(lineStart)) offsets.add(zone.textStart);
+            lineStart = zone.textStart;
+          }
+        } else if (zone.x - previousLine.x - previousLine.width >= 1.2 * Math.max(height, 1)) {
+          // A wide horizontal gap between zones on the same line separates cells.
+          offsets.add(lineStart);
+          offsets.delete(zone.textStart);
+          if (!columns.has(lineStart)) columns.set(lineStart, []);
+          columns.get(lineStart).push(zone.textStart);
+          lastColumnX = zone.x;
+        }
       }
       previousLine = zone;
     } else if (zone.type < 5) {
@@ -27,9 +53,18 @@ function getTextBlocks(page) {
 
   const boundaries = [...offsets].filter((offset) => offset >= 0 && offset <= bytes.length).sort((a, b) => a - b);
   const decoder = new TextDecoder();
-  return boundaries.slice(1).flatMap((end, index) =>
-    decoder.decode(bytes.subarray(boundaries[index], end)).split(/(?:\r?\n[ \t]*){2,}|[\f\x1d-\x1f]/u)
-  ).map((block) => block.trim().replace(/\r?\n/g, ' ')).filter(Boolean);
+  return boundaries.slice(1).flatMap((end, index) => {
+    const start = boundaries[index];
+    if (columns.has(start)) {
+      const positions = [start, ...columns.get(start), end];
+      return { cells: positions.slice(1).map((stop, i) =>
+        decoder.decode(bytes.subarray(positions[i], stop)).replace(/\0+$/u, '').trim().replace(/\r?\n/g, ' ')) };
+    }
+    const blocks = decoder.decode(bytes.subarray(start, end))
+      .split(/(?:\r?\n[ \t]*){2,}|[\f\x1d-\x1f]/u)
+      .map((block) => block.trim().replace(/\r?\n/g, ' ')).filter(Boolean);
+    return blocks.map((text, i) => ({ text, larger: i === blocks.length - 1 && headingEnds.has(end) }));
+  });
 }
 
 self.onmessage = async ({ data: { id, operation, data } }) => {

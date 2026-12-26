@@ -5,7 +5,6 @@ import { existsSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createDemoServer } from '../scripts/serve.mjs';
-import { createExplanationServer } from '../scripts/explain-server.mjs';
 
 const server = createDemoServer();
 await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -27,6 +26,24 @@ try {
     channel: 'chromium', headless: true, viewport: { width: 1280, height: 900 },
     ...(browserExecutable ? { executablePath: browserExecutable } : {}),
     args: [`--disable-extensions-except=${extension}`, `--load-extension=${extension}`],
+  });
+  // Keep automatic requests in the test profile, even if a real helper is running.
+  const worker = context.serviceWorkers()[0] || await context.waitForEvent('serviceworker');
+  await worker.evaluate(() => {
+    self.prompts = [];
+    self.fetch = async (url, options) => {
+      const { pathname } = new URL(url);
+      if (pathname === '/explain') {
+        self.prompts.push(JSON.parse(options.body).prompt);
+        const text = `## Пример объяснения\n\n**Ответ для читателя.** <b>Этот тег — текст.</b>\n\n${'Длинное пояснение для проверки прокрутки. '.repeat(500)}`;
+        return Response.json({ text });
+      }
+      if (pathname === '/speak') {
+        self.lastSpeech = JSON.parse(options.body).text;
+        return Response.json({ error: 'Тест без звука', code: 'SPEECH_KEY_REJECTED' });
+      }
+      throw new Error('Unexpected request');
+    };
   });
   const page = await context.newPage();
   const errors = [];
@@ -65,7 +82,7 @@ try {
     await panel.waitFor();
     assert.equal(await overlay.locator('.eyebrow').textContent(), 'Абзац');
     assert.equal(await overlay.locator('.text').textContent(), await page.locator('#russian').innerText());
-    assert.equal(await overlay.getByRole('button', { name: 'Объяснить как ребенку', exact: true }).count(), 1);
+    assert.equal(await overlay.getByRole('button', { name: 'Аудитория', exact: true }).count(), 1);
     await assertBounds();
   });
   await check('Вкладки и подсветка работают; щелчок вне окна закрывает его', async () => {
@@ -131,6 +148,48 @@ try {
     await page.locator('#russian').hover(); await page.waitForTimeout(700);
     assert.equal(await overlay.count(), 0);
   });
+  await check('Точка отделяет заголовок от абзаца только в копии для анализа', async () => {
+    await reset();
+    await page.evaluate(() => {
+      const sample = document.createElement('section');
+      sample.id = 'test-headings';
+      sample.innerHTML = '<p>Первая глава</p><h2>Первая <em>глава</em></h2><p>Начало книги.</p>' +
+        '<h3>Что дальше?</h3><div role="heading">The end</div><p>Последняя строка</p>';
+      document.body.append(sample);
+    });
+    await select('#test-headings');
+    const raw = await page.evaluate(() => getSelection().toString());
+    const expected = raw.replace(/Первая глава(?=\s+Начало)/u, 'Первая глава.').replace('The end', 'The end.');
+    assert.equal(await overlay.locator('.text').textContent(), expected);
+    assert.ok((await overlay.locator('.explanation textarea').inputValue()).includes(expected));
+    assert.equal(await page.locator('#test-headings h2').textContent(), 'Первая глава');
+    await reset();
+    await select('#test-headings em');
+    assert.equal(await overlay.locator('.text').textContent(), 'глава');
+    await page.locator('#test-headings').evaluate((node) => node.remove());
+  });
+  await check('В карте и промпте ячейки разделены чертой, разметка страницы сохранена', async () => {
+    await reset();
+    await page.evaluate(() => {
+      const sample = document.createElement('section');
+      sample.id = 'test-cells';
+      sample.innerHTML = '<h2>Покупки</h2><table><tr><th>Товар</th><th>Цена</th></tr>' +
+        '<tr><td>Цветной <b>карандаш</b></td><td>30</td></tr><tr><td>Тест</td><td>Тест</td></tr></table>' +
+        '<div role="row"><span role="rowheader">Цвет</span><span role="gridcell">Синий |</span></div>' +
+        '<pre>Обычная\tтабуляция</pre>';
+      document.body.append(sample);
+    });
+    await select('#test-cells');
+    const text = await overlay.locator('.text').textContent();
+    assert.match(text, /Покупки\.\s+Товар \| Цена \|\s+Цветной карандаш \| 30 \|\s+Тест \| Тест \|/u);
+    assert.match(text, /Цвет \| Синий \|\s+Обычная\tтабуляция/u);
+    assert.ok((await overlay.locator('.explanation textarea').inputValue()).includes(text));
+    assert.equal(await page.locator('#test-cells table').innerText(), 'Товар\tЦена\nЦветной карандаш\t30\nТест\tТест');
+    await reset();
+    await select('#test-cells b');
+    assert.equal(await overlay.locator('.text').textContent(), 'карандаш');
+    await page.locator('#test-cells').evaluate((node) => node.remove());
+  });
   await check('Окно удерживается в маленьком окне браузера, длинный текст прокручивается', async () => {
     await reset();
     await page.evaluate(() => { const p = document.createElement('p'); p.id = 'long'; p.textContent = 'Текст, тексты, текстом! Мысль... '.repeat(700); document.body.append(p); });
@@ -183,51 +242,67 @@ try {
     assert.equal(await overlay.count(), 0);
     await popup.locator('#enabled').check();
     await page.mouse.move(3, 3); await page.locator('#russian').click(); await panel.waitFor();
-    await check('Кнопка объяснения отправляет промпт с выделением и открывает ответ поверх анализа', async () => {
-      let requestPrompt;
-      const helper = createExplanationServer({
-        extensionId: id,
-        generate: async (prompt) => {
-          requestPrompt = prompt;
-          return `## Пример объяснения\n\n**Ответ для восьмого класса.** <b>Этот тег — текст.</b>\n\n${'Длинное пояснение для проверки прокрутки. '.repeat(500)}`;
-        },
-      });
-      await new Promise((resolve, reject) => {
-        helper.once('error', reject);
-        helper.listen(4174, '127.0.0.1', resolve);
-      });
-      try {
-        await reset();
-        await select('#russian');
-        const selection = await page.evaluate(() => getSelection().toString());
-        const actions = await overlay.locator('.legend-actions button').allTextContents();
-        assert.deepEqual(actions, ['Объяснить как ребенку', 'Подсветить воду']);
-        await overlay.getByRole('button', { name: 'Объяснить как ребенку', exact: true }).click();
-        const dialog = overlay.getByRole('dialog', { name: 'Объяснить как ребенку', exact: true });
-        const output = dialog.getByRole('status').filter({ hasText: 'Пример объяснения' });
-        await output.waitFor({ timeout: 10000 });
-        assert.equal(requestPrompt, `Ты гуру текущей темы, доктор наук, профессор. Напиши пост о тексте "${selection}". Объясните популярно, доходчиво, с живыми примерами из повседневной жизни, физики, философии, литературы, математики; смысл текста, чтобы аудитория постигла суть этого текста. Аудитория — школьники 8 класс. Тон — дружеский.`);
-        assert.equal(await dialog.evaluate((node) => node.matches(':modal')), true);
-        assert.equal(await output.locator('h2').textContent(), 'Пример объяснения');
-        assert.equal(await output.locator('strong').textContent(), 'Ответ для восьмого класса.');
-        assert.equal(await output.locator('b').count(), 0);
-        assert.match(await output.textContent(), /<b>Этот тег — текст\.<\/b>/u);
-        const speak = dialog.getByRole('button', { name: 'Произнести весь текст объяснения вслух', exact: true });
-        assert.equal(await speak.isDisabled(), false);
-        await speak.click();
-        assert.equal(await speak.textContent(), 'Остановить');
-        await speak.click();
-        const dialogBox = await dialog.boundingBox();
-        assert.ok(dialogBox.x >= 9 && dialogBox.x + dialogBox.width <= 640, JSON.stringify(dialogBox));
-        const explanationBody = dialog.locator('.explanation-body');
-        assert.equal(await explanationBody.evaluate((node) => getComputedStyle(node).overflowY), 'auto');
-        assert.ok(await explanationBody.evaluate((node) => node.scrollHeight > node.clientHeight));
-        await page.keyboard.press('Escape');
-        await dialog.waitFor({ state: 'hidden' });
-        assert.ok(await panel.isVisible());
-      } finally {
-        await new Promise((resolve) => helper.close(resolve));
-      }
+    await check('Аудитория сохраняется и меняет объяснение того же выделения по кнопке', async () => {
+      const audience = popup.getByRole('combobox', { name: 'Аудитория' });
+      assert.deepEqual(await audience.locator('option').allTextContents(), [
+        'Ученик 3-го класса', 'Ученик 8-го класса', 'Студент 1-го курса', 'Аспирант', 'Доцент', 'Академик', 'Оригинал',
+      ]);
+      assert.equal(await audience.inputValue(), 'grade8');
+      await worker.evaluate(() => { self.prompts = []; });
+      const lastPrompt = () => worker.evaluate(() => self.prompts.at(-1));
+      const requestCount = () => worker.evaluate(() => self.prompts.length);
+      await reset();
+      await select('#russian');
+      const selection = await page.evaluate(() => getSelection().toString());
+      const actions = await overlay.locator('.legend-actions button').allTextContents();
+      assert.deepEqual(actions, ['Аудитория', 'Подсветить воду']);
+      const dialog = overlay.getByRole('dialog', { name: 'Аудитория', exact: true });
+      const output = dialog.getByRole('status').filter({ hasText: 'Пример объяснения' });
+      await output.waitFor({ timeout: 10000 });
+      assert.ok((await lastPrompt()).includes(selection));
+      assert.ok((await lastPrompt()).includes('Аудитория — ученик 8-го класса.'));
+      assert.equal(await dialog.locator('textarea').inputValue(), await lastPrompt());
+      await audience.selectOption({ label: 'Академик' });
+      await popup.waitForFunction(async () => (await chrome.storage.local.get('audience')).audience === 'academician');
+      await popup.reload();
+      await audience.locator('option').last().waitFor({ state: 'attached' });
+      assert.equal(await audience.inputValue(), 'academician');
+      assert.equal(await requestCount(), 1);
+      assert.equal(await dialog.locator('.explanation-heading .pill').textContent(), 'Ученик 8-го класса');
+      await overlay.getByRole('button', { name: 'Аудитория', exact: true }).click();
+      await dialog.getByText('Академик', { exact: true }).waitFor();
+      await output.waitFor();
+      assert.equal(await requestCount(), 2);
+      assert.ok((await lastPrompt()).includes(selection));
+      assert.ok((await lastPrompt()).includes('Аудитория — академик.'));
+      assert.equal(await dialog.locator('textarea').inputValue(), await lastPrompt());
+      assert.equal(await output.locator('h2').textContent(), 'Пример объяснения.');
+      assert.equal(await output.locator('strong').textContent(), 'Ответ для читателя.');
+      assert.equal(await output.locator('b').count(), 0);
+      assert.match(await output.textContent(), /<b>Этот тег — текст\.<\/b>/u);
+      const speak = dialog.getByRole('button', { name: 'Произнести весь текст объяснения вслух', exact: true });
+      await speak.filter({ hasText: 'Чтение без звука' }).waitFor();
+      await dialog.getByRole('button', { name: 'Остановить озвучку', exact: true }).click();
+      assert.equal(await speak.isDisabled(), false);
+      await speak.click();
+      await speak.filter({ hasText: 'Чтение без звука' }).waitFor();
+      const dialogBox = await dialog.boundingBox();
+      assert.ok(dialogBox.x >= 9 && dialogBox.x + dialogBox.width <= 640, JSON.stringify(dialogBox));
+      const explanationBody = dialog.locator('.explanation-body');
+      assert.equal(await explanationBody.evaluate((node) => getComputedStyle(node).overflowY), 'scroll');
+      assert.ok(await explanationBody.evaluate((node) => node.scrollHeight > node.clientHeight));
+      await audience.selectOption({ label: 'Оригинал' });
+      await popup.waitForFunction(async () => (await chrome.storage.local.get('audience')).audience === 'original');
+      await overlay.getByRole('button', { name: 'Аудитория', exact: true }).click();
+      await dialog.getByText('Оригинал', { exact: true }).waitFor();
+      await dialog.getByRole('button', { name: 'Произнести исходный текст вслух' }).filter({ hasText: 'Чтение без звука' }).waitFor();
+      assert.equal(await dialog.locator('.explanation-text').textContent(), await overlay.locator('.text').textContent());
+      assert.equal(await dialog.locator('textarea').count(), 0);
+      assert.equal(await worker.evaluate(() => self.lastSpeech), selection);
+      assert.equal(await requestCount(), 2);
+      await dialog.getByRole('button', { name: 'Закрыть озвучку' }).click();
+      await dialog.waitFor({ state: 'hidden' });
+      assert.ok(await panel.isVisible());
     });
     await check('Локальный PDF открывается из меню; щелчок анализирует текст PDF', async () => {
       const fixture = await context.newPage();
@@ -256,6 +331,7 @@ try {
       await first.waitFor({ timeout: 10000 });
       assert.match(await first.textContent(), /Текст, тексты, текстом!/u);
       assert.match(await reader.locator('#document').textContent(), /Write, writes, writing!/u);
+      assert.deepEqual(await reader.locator('#document [role="cell"]').allTextContents(), ['Год', '2026']);
       const canvas = reader.getByRole('img', { name: 'Оригинал страницы 1' });
       await canvas.waitFor({ timeout: 10000 });
       await reader.locator('#save-bookmark').waitFor({ state: 'visible' });
@@ -285,6 +361,8 @@ try {
       }, bookmark);
       await reader.locator('#open-bookmark').click();
       await reader.getByRole('status').filter({ hasText: 'Открыта закладка: страница 1.' }).waitFor();
+      // The reader releases canvases outside the viewport.
+      await reader.locator('.pdf-preview').first().scrollIntoViewIfNeeded();
       const renderedColors = await canvas.evaluate((node) => {
         const { data } = node.getContext('2d').getImageData(0, 0, node.width, node.height);
         const palette = [[241, 200, 76], [40, 120, 66], [60, 110, 180]];
@@ -301,6 +379,8 @@ try {
       await first.click();
       const map = reader.locator('word-lens-overlay .text');
       await map.waitFor();
+      assert.equal(await reader.locator('.explanation-text').textContent(), await map.textContent());
+      assert.equal(await reader.locator('.explanation-heading .pill').textContent(), 'Оригинал');
       assert.equal(await map.locator('[data-root="текст"][data-count="3"]').count(), 3);
       await reader.keyboard.press('Escape');
       await check('DjVu сохраняет оригинал страниц и поддерживает анализ встроенного текста', async () => {
@@ -309,6 +389,8 @@ try {
         const status = reader.getByRole('status').filter({ hasText: 'страниц с текстом:' });
         await status.waitFor({ timeout: 15000 });
         assert.equal(await reader.locator('#document section').count(), 6);
+        const tableHeader = reader.locator('#document [role="row"]').filter({ hasText: 'Chunk ID\tUsage' });
+        assert.deepEqual(await tableHeader.locator('[role="cell"]').allTextContents(), ['Chunk ID', 'Usage']);
         const preview = reader.getByRole('img', { name: 'Оригинал страницы 1', exact: true });
         await preview.waitFor({ timeout: 15000 });
         assert.ok(await preview.evaluate((canvas) => {
@@ -321,6 +403,7 @@ try {
         await paragraph.click();
         await map.waitFor();
         assert.equal(await map.textContent(), original);
+        assert.equal(await reader.locator('.explanation-text').textContent(), original);
         await reader.keyboard.press('Escape');
 
         await reader.locator('#file').setInputFiles(path.join(assets, 'boy_jb2_rotate90.djvu'));

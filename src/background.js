@@ -1,3 +1,30 @@
+import { stageDiaryBook, takeDiaryBook } from './diary-books.mjs';
+
+async function openDiaryBook(file) {
+  const token = await stageDiaryBook(file);
+  let readerWindow;
+  try {
+    readerWindow = await chrome.windows.create({url:chrome.runtime.getURL(`pdf.html#diary-book=${token}`), state:'fullscreen', focused:true});
+    if (readerWindow?.id == null) throw new Error('The reader window was not created');
+    await chrome.windows.update(readerWindow.id, {state:'fullscreen'});
+    return {ok:true};
+  } catch (error) {
+    if (readerWindow?.id != null) await chrome.windows.remove(readerWindow.id).catch(() => {});
+    await takeDiaryBook(token).catch(() => {});
+    throw error;
+  }
+}
+
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (message?.type !== 'open-diary-book' || sender.id !== chrome.runtime.id || sender.frameId !== 0 || !sender.url) return;
+  const origin = new URL(sender.url).origin;
+  if (origin !== 'https://health-diary-rnx.xunirabul.chatgpt.site' && origin !== 'http://127.0.0.1:43183') return;
+  const file = message.file;
+  if (!(file instanceof File) || !/\.(pdf|djvu?)$/i.test(file.name)) return;
+  openDiaryBook(file).then(sendResponse, () => sendResponse({error:'Не удалось открыть полноэкранное окно Словолупы.'}));
+  return true;
+});
+
 async function explain(prompt) {
   if (typeof prompt !== 'string' || !prompt.trim()) return { error: 'Выделите текст для объяснения.' };
   if (new TextEncoder().encode(prompt).length > 240_000) {
@@ -29,7 +56,7 @@ async function synthesizeSpeech(text, speed, voice) {
     });
     return await response.json();
   } catch {
-    return { error: 'Помощник озвучки не ответил. Запустите Start-Explanation.ps1 и проверьте ключ Yandex SpeechKit.' };
+    return { error: 'Помощник озвучки не ответил. Запустите Start-Explanation.ps1 и проверьте ключ для озвучки.' };
   }
 }
 
@@ -52,7 +79,7 @@ async function fetchSpeechAudio(url) {
     const response = await fetch(endpoint, { redirect: 'error', signal: AbortSignal.timeout(90_000) });
     if (!response.ok) {
       const details = await response.json().catch(() => ({}));
-      return { error: details.error || `Помощник озвучки вернул ошибку ${response.status}.` };
+      return { error: details.error || `Помощник озвучки вернул ошибку ${response.status}.`, code: details.code };
     }
     const contentType = response.headers.get('content-type') || 'audio/mpeg';
     const buffer = await response.arrayBuffer();

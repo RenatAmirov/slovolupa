@@ -1,17 +1,20 @@
 import { analyze } from './analyzer.cjs';
 import { Lens } from './lens.js';
-import { DEFAULTS, readSettings } from './settings.js';
+import { DEFAULTS, readSettings, sanitize } from './settings.js';
+import { CELL, HEADING, analysisText, paragraphText } from './analysis-text.js';
 
 if (!globalThis.__wordLensLoaded) {
   globalThis.__wordLensLoaded = true;
   start();
 }
 
-function start() {
-  let settings = { ...DEFAULTS };
+async function start() {
+  // Load the saved mode before the first selection can trigger an external request.
+  let settings = await readSettings();
   let mouseSelection = null;
   const lens = new Lens({
     onClose: dismiss,
+    getAudience: () => settings.audience,
     onWaterChange: (value) => {
       settings.highlightWater = value;
       try { chrome.storage.local.set({ highlightWater: value }); } catch { /* Standalone demo. */ }
@@ -47,7 +50,7 @@ function start() {
   }
   function paragraphAt(target, x, y) {
     if (!(target instanceof Element) || ignored(target)) return null;
-    const semantic = target.closest('p, li, blockquote, figcaption, dd, dt, td, th');
+    const semantic = target.closest(`${HEADING}, ${CELL}, p, li, blockquote, figcaption, dd, dt`);
     if (semantic && !ignored(semantic)) return semantic;
     // Many sites use styled divs for paragraphs. Start at the actual text under
     // the pointer, so clicking an empty container never analyzes an entire page.
@@ -69,7 +72,7 @@ function start() {
     if (!event.detail || event.button !== 0 || event.defaultPrevented || lens.contains(event) || hasSelection()) return;
     if (event.target instanceof Element && event.target.closest('a, button, label, summary, [role="button"], [role="link"]')) return;
     const paragraph = paragraphAt(event.target, event.clientX, event.clientY);
-    if (paragraph) show(paragraph.innerText, 'paragraph');
+    if (paragraph) show(paragraphText(paragraph), 'paragraph');
   });
   document.addEventListener('pointerdown', (event) => {
     if (lens.contains(event)) {
@@ -87,11 +90,11 @@ function start() {
     mouseSelection = null;
     if (lens.contains(event)) return;
     const text = selectedText();
-    if (text !== before) show(text, 'selection');
+    if (text && text !== before) show(analysisText(window.getSelection().getRangeAt(0), text), 'selection');
   }, { passive: true });
   document.addEventListener('pointercancel', () => { mouseSelection = null; });
   document.addEventListener('keydown', (event) => {
-    if (lens.handleExplanationKey(event)) {
+    if (lens.handleRulerKey(event) || lens.handleExplanationKey(event)) {
       event.preventDefault();
       return;
     }
@@ -120,11 +123,12 @@ function start() {
   window.visualViewport?.addEventListener('resize', viewportChanged, { passive: true });
   window.visualViewport?.addEventListener('scroll', viewportChanged, { passive: true });
   window.addEventListener('blur', () => { mouseSelection = null; });
-  readSettings().then((value) => { settings = value; });
   try {
     chrome.storage.onChanged.addListener((changes, area) => {
       if (area !== 'local') return;
       for (const key of Object.keys(DEFAULTS)) if (changes[key]) settings[key] = changes[key].newValue ?? DEFAULTS[key];
+      settings = sanitize(settings);
+      if (!changes.enabled && !changes.highlightWater) return;
       if (!settings.enabled) lens.hide();
       else if (lens.visible) { lens.highlightWater = settings.highlightWater; lens.render(); }
     });

@@ -1,8 +1,25 @@
-export const DEFAULTS = Object.freeze({ enabled: true, highlightWater: false });
+export const AUDIENCES = Object.freeze({
+  grade3: 'Ученик 3-го класса',
+  grade8: 'Ученик 8-го класса',
+  freshman: 'Студент 1-го курса',
+  postgraduate: 'Аспирант',
+  associateProfessor: 'Доцент',
+  academician: 'Академик',
+  original: 'Оригинал',
+});
+
+export const DEFAULTS = Object.freeze({ enabled: true, highlightWater: false, hideBookOriginal: false, audience: 'grade8' });
+
+export function audienceId(value) {
+  return typeof value === 'string' && Object.hasOwn(AUDIENCES, value) ? value : DEFAULTS.audience;
+}
+
 export function sanitize(value = {}) {
   return {
     enabled: typeof value.enabled === 'boolean' ? value.enabled : DEFAULTS.enabled,
     highlightWater: typeof value.highlightWater === 'boolean' ? value.highlightWater : DEFAULTS.highlightWater,
+    hideBookOriginal: typeof value.hideBookOriginal === 'boolean' ? value.hideBookOriginal : DEFAULTS.hideBookOriginal,
+    audience: audienceId(value.audience),
   };
 }
 export async function readSettings() {

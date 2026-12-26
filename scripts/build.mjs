@@ -4,10 +4,9 @@ import { deflateSync } from 'node:zlib';
 await mkdir('extension/icons', { recursive: true });
 await build({ entryPoints: { content: 'src/content.js', popup: 'src/popup.js', background: 'src/background.js' }, outdir: 'extension', bundle: true, minify: true, target: 'chrome111', legalComments: 'eof', loader: { '.woff2': 'binary' } });
 for (const file of ['explain-server.mjs', 'Start-Explanation.ps1']) await copyFile(`scripts/${file}`, `extension/${file}`);
-await copyFile('node_modules/@fontsource-variable/manrope/LICENSE', 'extension/Manrope-LICENSE.txt');
-await copyFile('src/popup.html', 'extension/popup.html');
 await mkdir('extension/pdfjs', { recursive: true });
-for (const file of ['pdf.html', 'pdf-reader.mjs', 'djvu-reader.mjs']) await copyFile(`src/${file}`, `extension/${file}`);
+for (const file of ['popup.html', 'settings.js']) await copyFile(`src/${file}`, `extension/${file}`);
+for (const file of ['pdf.html', 'pdf-reader.mjs', 'djvu-reader.mjs', 'diary-books.mjs', 'health-diary.js']) await copyFile(`src/${file}`, `extension/${file}`);
 await build({
   entryPoints: ['src/djvu-worker.mjs'], outfile: 'extension/djvu-worker.js',
   bundle: true, minify: true, target: 'chrome111', legalComments: 'eof',

@@ -1,6 +1,8 @@
 import { analyze } from './analyzer.cjs';
 import { translateEnglish, translateWord } from './translation.mjs';
-import { explanationPrompt, requestExplanation } from './explanation.js';
+import { explanationPrompt, helperError, requestExplanation } from './explanation.js';
+import { needsHeadingPeriod } from './analysis-text.js';
+import { AUDIENCES, DEFAULTS } from './settings.js';
 import latinFont from '@fontsource-variable/manrope/files/manrope-latin-wght-normal.woff2';
 import cyrillicFont from '@fontsource-variable/manrope/files/manrope-cyrillic-wght-normal.woff2';
 
@@ -48,13 +50,15 @@ button:focus-visible, [tabindex]:focus-visible { outline: 2px solid #3c8069; out
 .explanation { position: fixed; z-index: 2; inset: 10px auto auto 10px; width: calc(50vw - 20px); height: calc(100dvh - 20px); max-width: none; max-height: none; margin: 0; padding: 0; border: 1px solid #d8e1db; border-radius: 14px; background: #fbfcfa; color: #193b33; font: 15px/1.65 system-ui, sans-serif; }
 .explanation[open] { display: flex; flex-direction: column; }
 .explanation::backdrop { background: #e7f0e980; }
-.explanation .header { border-bottom: 1px solid #e4e9e3; }
-.explanation h2 { flex: 1; margin: 0; font-size: 18px; }
+.explanation .header { flex-wrap: wrap; border-bottom: 1px solid #e4e9e3; }
+.explanation-heading { flex: 1; display: flex; align-items: center; flex-wrap: wrap; gap: 4px 10px; }
+.explanation h2 { margin: 0; font-size: 18px; }
 .explanation-actions { display: flex; align-items: center; gap: 6px; } .explanation .speak-button { border: 1px solid #b8cbbd; border-radius: 6px; padding: 5px 8px; background: #edf4ed; color: #20573f; font-size: 11px; white-space: nowrap; } .explanation .speak-button[aria-pressed=true] { background: #f9e9cd; color: #805314; } .explanation .speak-button:disabled, .speech-control:disabled { opacity: .55; cursor: not-allowed; }
 .playback-controls { display: none; align-items: center; flex-wrap: wrap; gap: 4px; margin: 0 0 9px; padding: 4px 6px; border: 1px solid #d8e5da; border-radius: 7px; background: #f3f8f3; } .playback-controls.visible { display: flex; } .speech-control { display: grid; width: 26px; height: 26px; place-items: center; border: 1px solid #b8cbbd; border-radius: 50%; padding: 0; background: #fff; color: #20573f; font: 14px/1 system-ui, sans-serif; } .speech-control:hover:not(:disabled) { background: #e3efe5; } .speech-control.stop { background: #f9e9cd; color: #805314; } .speed-controls, .voice-controls { display: flex; align-items: center; gap: 3px; margin-left: 2px; padding-left: 5px; border-left: 1px solid #d8e5da; } .speed-controls input { width: 64px; accent-color: #28654c; } .speed-value { min-width: 30px; color: #356049; font-size: 10px; font-variant-numeric: tabular-nums; } .voice-controls select { max-width: 112px; height: 26px; border: 1px solid #b8cbbd; border-radius: 5px; background: #fff; color: #20573f; font: 11px system-ui, sans-serif; } .playback-controls .hint { margin: 0 0 0 3px; font-size: 10px; white-space: nowrap; }
 .explanation-body { flex: 1 1 auto; min-height: 0; padding: 16px 18px; overflow-y: scroll; overflow-x: hidden; overscroll-behavior: contain; scrollbar-color: #6d9981 #edf2ed; scrollbar-width: auto; }
 .explanation-body::-webkit-scrollbar { width: 12px; } .explanation-body::-webkit-scrollbar-track { background: #edf2ed; } .explanation-body::-webkit-scrollbar-thumb { min-height: 36px; border: 3px solid #edf2ed; border-radius: 8px; background: #6d9981; }
 .explanation-text { overflow-wrap: anywhere; }
+.explanation[data-audience="original"] .explanation-text { white-space: pre-wrap; }
 .explanation-text::highlight(slovolupa-current-sentence) { background: #ffd5e0; color: #193b33; }
 .explanation-text > :first-child { margin-top: 0; } .explanation-text > :last-child { margin-bottom: 0; }
 .explanation-text h1, .explanation-text h2, .explanation-text h3 { line-height: 1.25; color: #174b3e; } .explanation-text h1 { font-size: 1.45em; } .explanation-text h2 { font-size: 1.22em; } .explanation-text h3 { font-size: 1.08em; }
@@ -140,8 +144,17 @@ function renderMarkdown(output, markdown) {
       if (index < lines.length) index++;
       const pre = el('pre'); pre.append(el('code', '', code.join('\n'))); fragment.append(pre); continue;
     }
-    const heading = line.match(/^(#{1,3})\s+(.+)$/);
-    if (heading) { const node = el(`h${heading[1].length}`); appendMarkdownInline(node, heading[2]); fragment.append(node); index++; continue; }
+    const heading = line.match(/^(#{1,6})\s+(\S.*)$/);
+    if (heading) {
+      const node = el(`h${heading[1].length}`);
+      appendMarkdownInline(node, heading[2].trimEnd());
+      if (needsHeadingPeriod(node.textContent)) node.append('.');
+      // Speech and highlighting share textContent, which omits block boundaries.
+      if (fragment.lastChild) fragment.append('\n');
+      fragment.append(node, '\n');
+      index++;
+      continue;
+    }
     if (/^\s{0,3}([-*_])(?:\s*\1){2,}\s*$/.test(line)) { fragment.append(el('hr')); index++; continue; }
     const listMatch = line.match(/^\s*([-*+])\s+(.+)$/);
     const orderedMatch = line.match(/^\s*\d+[.)]\s+(.+)$/);
@@ -163,7 +176,7 @@ function renderMarkdown(output, markdown) {
       fragment.append(quote); continue;
     }
     const paragraph = el('p');
-    while (index < lines.length && lines[index].trim() && !/^```|^(#{1,3})\s+|^\s*([-*+])\s+|^\s*\d+[.)]\s+|^>/.test(lines[index])) {
+    while (index < lines.length && lines[index].trim() && !/^```|^#{1,6}\s+\S|^\s*([-*+])\s+|^\s*\d+[.)]\s+|^>/.test(lines[index])) {
       if (paragraph.childNodes.length) paragraph.append(document.createElement('br'));
       appendMarkdownInline(paragraph, lines[index++]);
     }
@@ -174,7 +187,8 @@ function renderMarkdown(output, markdown) {
 
 function speechSentenceRanges(text) {
   const ranges = [];
-  for (const match of text.matchAll(/[^.!?…]+[.!?…]*|[.!?…]+/gu)) {
+  // Keep the same boundaries as splitForSpeech, including headings ending in a colon.
+  for (const match of text.matchAll(/[^.!?…\r\n]+(?:[.!?…]+[»”’"')\]}]*)?|[.!?…]+/gu)) {
     const source = match[0];
     const left = source.search(/\S/u);
     const right = source.search(/\s*$/u);
@@ -236,9 +250,10 @@ function textOffsetAtPoint(root, x, y) {
 }
 
 export class Lens {
-  constructor({ onClose, onWaterChange }) {
+  constructor({ onClose, onWaterChange, getAudience = () => DEFAULTS.audience }) {
     this.onClose = onClose;
     this.onWaterChange = onWaterChange;
+    this.getAudience = getAudience;
     this.host = el('word-lens-overlay');
     this.host.id = 'word-lens-overlay';
     this.shadow = this.host.attachShadow({ mode: 'open' });
@@ -259,16 +274,26 @@ export class Lens {
   get explanationOpen() { return Boolean(this.explanationDialog?.open); }
   toggleSpeech() { return this.onSpeechToggle?.() || false; }
   handleExplanationKey(event) { return this.onExplanationKey?.(event) || false; }
-  handleRulerKey(key) { return this.onRulerKey?.(key) || false; }
+  handleRulerKey(event) {
+    if (!this.visible || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return false;
+    if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return false;
+    return this.onRulerKey?.(event.key === 'ArrowUp' ? -1 : 1) || false;
+  }
 
   showExplanation(automatic = false) {
-    if (this.explanationOpen) return;
-    const prompt = explanationPrompt(this.result.text);
+    const audience = this.getAudience();
+    if (this.explanationOpen && this.explanationDialog.dataset.audience === audience) return;
+    this.closeExplanation?.();
+    const prompt = explanationPrompt(this.result.text, audience);
+    const original = prompt === null;
     const dialog = el('dialog', 'explanation');
+    dialog.dataset.audience = audience;
     dialog.setAttribute('aria-labelledby', 'explanation-title');
-    const title = el('h2', '', 'Объяснить как ребенку');
+    const title = el('h2', '', 'Аудитория');
     title.id = 'explanation-title';
-    const close = button('×', 'close', () => dialog.close(), 'Закрыть объяснение');
+    const heading = el('div', 'explanation-heading');
+    heading.append(title, el('span', 'pill', AUDIENCES[audience]));
+    const close = button('×', 'close', () => closeDialog(), original ? 'Закрыть озвучку' : 'Закрыть объяснение');
     let isSpeaking = false;
     let isPaused = false;
     let simulatedReading = false;
@@ -280,7 +305,7 @@ export class Lens {
     let audioSources = [];
     let audioRequestId = 0;
     let speechRequestId = 0;
-    let speechSpeed = 1.7;
+    let speechSpeed = 1.5;
     let speechVoice = 'filipp';
     let sentenceIndex = 0;
     let requestedSentenceIndex = 0;
@@ -413,7 +438,7 @@ export class Lens {
       }
       chrome.runtime.sendMessage({ type: 'fetch-speech-audio', url: playbackUrls[sentenceIndex] }).then((response) => {
         if (!isSpeaking || requestId !== audioRequestId) return;
-        if (!response?.audio) throw new Error(response?.error || 'Помощник не вернул аудиофайл.');
+        if (!response?.audio) throw helperError(response, 'Помощник не вернул аудиофайл.');
         const binary = atob(response.audio);
         const bytes = new Uint8Array(binary.length);
         for (let index = 0; index < binary.length; index++) bytes[index] = binary.charCodeAt(index);
@@ -421,7 +446,7 @@ export class Lens {
         startAudio(audioSources[sentenceIndex], requestId);
       }).catch((error) => {
         if (!isSpeaking || requestId !== audioRequestId) return;
-        if (/Yandex SpeechKit отклонил ключ/iu.test(error?.message || '')) {
+        if (error?.code === 'SPEECH_KEY_REJECTED') {
           playbackUrls = [];
           speak.textContent = 'Чтение без звука';
           speak.disabled = true;
@@ -479,17 +504,17 @@ export class Lens {
     const resume = button('▶', 'speech-control', resumeSpeech, 'Продолжить озвучку');
     const stop = button('■', 'speech-control stop', finish, 'Остановить озвучку');
     const previous = button('⏮', 'speech-control', () => playSentence(Math.max(0, sentenceIndex - 1)), 'Вернуться на одно предложение назад');
-    const next = button('⏭', 'speech-control', () => playSentence(Math.min(playbackUrls.length - 1, sentenceIndex + 1)), 'Перейти на одно предложение вперёд');
+    const next = button('⏭', 'speech-control', () => playSentence(sentenceIndex + 1), 'Перейти на одно предложение вперёд');
     const speedControls = el('div', 'speed-controls');
     speedControls.setAttribute('aria-label', 'Скорость произношения');
     const speedDown = button('−', 'speech-control', () => changeSpeed(speechSpeed - .1), 'Уменьшить скорость на 0.1');
     const speedSlider = el('input', '');
     speedSlider.type = 'range';
-    speedSlider.min = '.5'; speedSlider.max = '2'; speedSlider.step = '.1'; speedSlider.value = '1.7';
+    speedSlider.min = '.5'; speedSlider.max = '2'; speedSlider.step = '.1'; speedSlider.value = String(speechSpeed);
     speedSlider.setAttribute('aria-label', 'Скорость произношения');
     speedSlider.addEventListener('input', () => changeSpeed(Number(speedSlider.value)));
     const speedUp = button('+', 'speech-control', () => changeSpeed(speechSpeed + .1), 'Увеличить скорость на 0.1');
-    const speedValue = el('span', 'speed-value', '1.7×');
+    const speedValue = el('span', 'speed-value', `${speechSpeed.toFixed(1)}×`);
     speedControls.append(speedDown, speedSlider, speedUp, speedValue);
     const voiceControls = el('div', 'voice-controls');
     voiceControls.setAttribute('aria-label', 'Голос произношения');
@@ -506,16 +531,17 @@ export class Lens {
     const requestSpeech = (startAt) => {
       requestedSentenceIndex = startAt;
       const requestId = ++speechRequestId;
-      chrome.runtime.sendMessage({ type: 'synthesize-speech', text: spokenText, speed: speechSpeed, voice: speechVoice }).then((response) => {
+      const text = original ? result.textContent : spokenText;
+      chrome.runtime.sendMessage({ type: 'synthesize-speech', text, speed: speechSpeed, voice: speechVoice }).then((response) => {
         if (!isSpeaking || requestId !== speechRequestId) return;
-        if (!Array.isArray(response?.urls) || !response.urls.length) throw new Error(response?.error || 'Помощник не вернул аудио.');
+        if (!Array.isArray(response?.urls) || !response.urls.length) throw helperError(response, 'Помощник не вернул аудио.');
         playbackUrls = response.urls;
         speak.textContent = 'Произнести вслух';
         speak.disabled = false;
         playSentence(Math.min(requestedSentenceIndex, playbackUrls.length - 1), isPaused);
       }).catch((error) => {
         if (!isSpeaking || requestId !== speechRequestId) return;
-        if (/Yandex SpeechKit отклонил ключ/iu.test(error?.message || '')) {
+        if (error?.code === 'SPEECH_KEY_REJECTED') {
           playbackUrls = [];
           speak.textContent = 'Чтение без звука';
           speak.disabled = true;
@@ -570,17 +596,17 @@ export class Lens {
       voiceSelect.value = speechVoice;
       restartSpeech('Меняем голос…');
     };
-    const speak = button('Произнести вслух', 'speak-button', startSpeaking, 'Произнести весь текст объяснения вслух');
+    const speak = button('Произнести вслух', 'speak-button', () => startSpeaking(),
+      original ? 'Произнести исходный текст вслух' : 'Произнести весь текст объяснения вслух');
     speak.setAttribute('aria-pressed', 'false');
     speak.disabled = true;
-    speak.title = 'Озвучить качественным голосом Yandex SpeechKit';
     const actions = el('div', 'explanation-actions');
     actions.append(speak, close);
     const header = el('div', 'header');
-    header.append(title, actions);
+    header.append(heading, actions);
 
     const body = el('div', 'explanation-body');
-    const result = el('div', 'explanation-text', 'Готовим объяснение…');
+    const result = el('div', 'explanation-text', original ? this.result.text : 'Готовим объяснение…');
     result.setAttribute('role', 'status');
     result.addEventListener('dblclick', (event) => {
       const selection = this.shadow.getSelection?.() || getSelection();
@@ -600,14 +626,19 @@ export class Lens {
       else if (isSpeaking) requestedSentenceIndex = index;
       else startSpeaking(index);
     });
-    const details = el('details');
-    const promptField = el('textarea');
-    promptField.rows = 6;
-    promptField.readOnly = true;
-    promptField.value = prompt;
-    promptField.setAttribute('aria-label', 'Промпт с выделенным текстом');
-    details.append(el('summary', '', 'Показать промпт'), promptField);
-    body.append(el('p', 'hint', 'Запрос на объяснение отправляется в DarkAPI через локальный помощник.'), playback, result, details);
+    const hint = original ? 'Исходный текст отправляется только на озвучку.'
+      : 'Для объяснения локальный помощник отправляет текст во внешний сервис.';
+    body.append(el('p', 'hint', hint), playback, result);
+    if (!original) {
+      const details = el('details');
+      const promptField = el('textarea');
+      promptField.rows = 6;
+      promptField.readOnly = true;
+      promptField.value = prompt;
+      promptField.setAttribute('aria-label', 'Промпт с выделенным текстом');
+      details.append(el('summary', '', 'Показать промпт'), promptField);
+      body.append(details);
+    }
     const goToSentence = (target) => {
       if (result.dataset.ready !== 'true') return;
       const ranges = isSpeaking ? spokenSentenceRanges : speechSentenceRanges(result.textContent.trim());
@@ -627,7 +658,6 @@ export class Lens {
       else if (event.key === 'PageUp') body.scrollBy({ top: -body.clientHeight * .85, behavior: 'auto' });
       else if (event.key === 'PageDown') body.scrollBy({ top: body.clientHeight * .85, behavior: 'auto' });
       else if (event.key === 'ArrowUp' || event.key === 'ArrowDown') {
-        if (this.handleRulerKey(event.key)) return true;
         const lineHeight = Number.parseFloat(getComputedStyle(body).lineHeight) || 25;
         body.scrollBy({ top: event.key === 'ArrowUp' ? -lineHeight : lineHeight, behavior: 'auto' });
       } else return false;
@@ -635,33 +665,43 @@ export class Lens {
     };
     this.onExplanationKey = explanationKey;
     dialog.append(header, body);
-    dialog.addEventListener('close', () => {
+    // The native close event is delayed. Stop playback before starting a new explanation.
+    const closeDialog = () => {
+      dialog.removeEventListener('close', closeDialog);
+      dialog.close();
       if (isSpeaking) finish();
-      if (this.onSpeechToggle === toggleSpeech) this.onSpeechToggle = null;
-      if (this.onExplanationKey === explanationKey) this.onExplanationKey = null;
-      if (this.explanationDialog === dialog) this.explanationDialog = null;
+      this.onSpeechToggle = null;
+      this.onExplanationKey = null;
+      this.explanationDialog = null;
+      this.closeExplanation = null;
       dialog.remove();
-    }, { once: true });
+    };
+    dialog.addEventListener('close', closeDialog);
 
+    this.closeExplanation = closeDialog;
     this.explanationDialog = dialog;
     this.shadow.append(dialog);
     dialog.show();
     if (automatic) this.shadow.activeElement?.blur();
     else close.focus();
-    requestExplanation(prompt).then(
-      (text) => {
-        if (!dialog.open) return;
-        renderMarkdown(result, text);
-        result.dataset.ready = 'true';
-        speak.disabled = false;
-        startSpeaking();
-      },
-      (error) => { if (dialog.open) result.textContent = error.message; },
-    );
+    const startReading = () => {
+      result.dataset.ready = 'true';
+      speak.disabled = false;
+      startSpeaking();
+    };
+    if (original) {
+      startReading();
+      return;
+    }
+    requestExplanation(prompt).then((text) => {
+      if (!dialog.open) return;
+      renderMarkdown(result, text);
+      startReading();
+    }, (error) => { if (dialog.open) result.textContent = error.message; });
   }
 
   show(result, mode, highlightWater) {
-    this.explanationDialog?.close();
+    this.closeExplanation?.();
     this.hideWordInfo();
     this.host.dataset.mode = mode;
     loadMapFont();
@@ -695,7 +735,7 @@ export class Lens {
     }
   }
   hide() {
-    this.explanationDialog?.close();
+    this.closeExplanation?.();
     this.hideWordInfo();
     this.visible = false;
     this.host.remove();
@@ -885,7 +925,7 @@ export class Lens {
     });
     toggle.setAttribute('aria-pressed', String(this.highlightWater));
     const actions = el('div', 'legend-actions');
-    actions.append(button('Объяснить как ребенку', 'explain-button', () => this.showExplanation()), toggle);
+    actions.append(button('Аудитория', 'explain-button', () => this.showExplanation()), toggle);
     legend.append(actions);
     const text = el('div', `text${this.highlightWater ? ' show-water' : ''}`);
     text.setAttribute('dir', 'auto');
@@ -908,8 +948,11 @@ export class Lens {
     this.hideWordInfo();
     if (this.mode === 'selection' || this.mode === 'paragraph') {
       const ruler = el('div', 'reading-ruler');
-      let pointerOnText = false;
-      let rulerLineHeight = 0;
+      let rulerLineIndex = -1;
+      let scaleWidth = 0;
+      let scaleHeight = 0;
+      const textRange = document.createRange();
+      textRange.selectNodeContents(text);
       ruler.setAttribute('aria-hidden', 'true');
       const scale = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
       ruler.append(scale);
@@ -935,56 +978,84 @@ export class Lens {
           }
         }
       };
-      const rulerLineAt = (event) => {
-        const hit = this.shadow.elementFromPoint(event.clientX, event.clientY);
-        const word = hit?.closest?.('.word') || event.target.closest?.('.word');
-        if (word && text.contains(word)) {
-          const rect = Array.from(word.getClientRects()).find((item) => event.clientY >= item.top && event.clientY <= item.bottom);
-          if (rect) return rect;
+      const measureLines = () => {
+        // Inline fragments on the same line share a baseline even when font sizes differ.
+        const fragments = Array.from(textRange.getClientRects()).sort((a, b) => a.top - b.top);
+        const lines = [];
+        for (const { top, bottom } of fragments) {
+          if (bottom <= top) continue;
+          const lastLine = lines.at(-1);
+          if (lastLine && top < lastLine.bottom) lastLine.bottom = Math.max(lastLine.bottom, bottom);
+          else lines.push({ top, bottom });
         }
-        let nearest = null, nearestDistance = Infinity;
-        for (const candidate of text.querySelectorAll('.word')) {
-          for (const rect of candidate.getClientRects()) {
-            if (event.clientY < rect.top || event.clientY > rect.bottom) continue;
-            const distance = event.clientX < rect.left ? rect.left - event.clientX : event.clientX > rect.right ? event.clientX - rect.right : 0;
-            if (distance < nearestDistance) { nearest = rect; nearestDistance = distance; }
+        return lines;
+      };
+      const positionRuler = (line, reveal = false) => {
+        if (!line) {
+          ruler.classList.remove('visible');
+          return;
+        }
+        const textRect = text.getBoundingClientRect();
+        const viewport = body.getBoundingClientRect();
+        const visibleTop = Math.max(0, viewport.top);
+        const visibleBottom = Math.min(window.innerHeight, viewport.bottom);
+        const lineHeight = Number.parseFloat(getComputedStyle(text).lineHeight) || 26;
+        const height = Math.max(30, Math.round(lineHeight * 2));
+        const width = Math.max(1, Math.round(textRect.width));
+        let lineTop = line.top;
+        let top = line.bottom + 3;
+        if (reveal) {
+          const scrollBy = Math.max(0, Math.min(top + height - visibleBottom, lineTop - visibleTop));
+          const scroll = lineTop < visibleTop ? lineTop - visibleTop : scrollBy;
+          if (scroll) {
+            const previousScrollTop = body.scrollTop;
+            body.scrollBy({ top: scroll, behavior: 'instant' });
+            const scrolled = body.scrollTop - previousScrollTop;
+            lineTop -= scrolled;
+            top -= scrolled;
           }
         }
-        return nearest;
+        // Clip the ruler at the panel edge instead of pushing it back onto the text.
+        if (top <= visibleTop || top >= visibleBottom || lineTop >= visibleBottom) {
+          ruler.classList.remove('visible');
+          return;
+        }
+        const left = Math.max(4, Math.min(textRect.left, window.innerWidth - width - 4));
+        ruler.style.left = `${left}px`;
+        ruler.style.top = `${top}px`;
+        ruler.style.width = `${width}px`;
+        ruler.style.height = `${height}px`;
+        ruler.style.clipPath = `inset(0 0 ${Math.max(0, top + height - visibleBottom)}px 0)`;
+        if (width !== scaleWidth || height !== scaleHeight) {
+          drawRuler(width, height);
+          scaleWidth = width;
+          scaleHeight = height;
+        }
+        ruler.classList.add('visible');
       };
       const showRuler = (event) => {
         if (event.pointerType && event.pointerType !== 'mouse') return;
-        const line = rulerLineAt(event);
-        if (!line) { ruler.classList.remove('visible'); return; }
-        const textRect = text.getBoundingClientRect();
-        const lineHeight = Number.parseFloat(getComputedStyle(text).lineHeight) || line.height || 26;
-        rulerLineHeight = lineHeight;
-        const height = Math.max(30, Math.round(lineHeight * 2));
-        const width = Math.max(1, Math.round(textRect.width));
-        const left = Math.max(4, Math.min(textRect.left, window.innerWidth - width - 4));
-        const top = Math.max(4, Math.min(line.bottom + 3, window.innerHeight - height - 4));
-        ruler.style.left = `${Math.round(left)}px`;
-        ruler.style.top = `${Math.round(top)}px`;
-        ruler.style.width = `${width}px`;
-        ruler.style.height = `${height}px`;
-        drawRuler(width, height);
-        ruler.classList.add('visible');
-        pointerOnText = true;
+        const lines = measureLines();
+        rulerLineIndex = lines.findIndex((line, index) => {
+          const nextLine = lines[index + 1];
+          return !nextLine || event.clientY < (line.bottom + nextLine.top) / 2;
+        });
+        positionRuler(lines[rulerLineIndex]);
       };
       text.addEventListener('pointermove', showRuler);
       text.addEventListener('pointerleave', () => {
-        pointerOnText = false;
+        rulerLineIndex = -1;
         ruler.classList.remove('visible');
       });
-      body.addEventListener('scroll', () => ruler.classList.remove('visible'), { passive: true });
-      this.onRulerKey = (key) => {
-        if (!pointerOnText || !ruler.classList.contains('visible')) return false;
-        const currentTop = Number.parseFloat(ruler.style.top) || 0;
-        const height = ruler.getBoundingClientRect().height;
-        const delta = key === 'ArrowUp' ? -rulerLineHeight : rulerLineHeight;
-        const nextTop = Math.max(4, Math.min(currentTop + delta, window.innerHeight - height - 4));
-        if (nextTop === currentTop) return false;
-        ruler.style.top = `${Math.round(nextTop)}px`;
+      body.addEventListener('scroll', () => {
+        if (rulerLineIndex >= 0) positionRuler(measureLines()[rulerLineIndex]);
+      }, { passive: true });
+      this.onRulerKey = (direction) => {
+        if (rulerLineIndex < 0) return false;
+        const lines = measureLines();
+        if (!lines.length) return false;
+        rulerLineIndex = Math.max(0, Math.min(rulerLineIndex + direction, lines.length - 1));
+        positionRuler(lines[rulerLineIndex], true);
         return true;
       };
     }

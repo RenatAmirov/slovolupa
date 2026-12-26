@@ -23,6 +23,8 @@
   .page-columns { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: clamp(16px, 3vw, 34px); align-items: start; }
   .pdf-preview { display: grid; place-items: center; width: 100%; border: 1px solid #d8e1d7; background: #fff; overflow: hidden; color: #536759; }
   .pdf-preview canvas { display: block; width: 100%; height: auto; }
+  .hide-book-original .page-columns { grid-template-columns: minmax(0, 1fr); }
+  .hide-book-original .pdf-preview { display: none; }
   .page-columns h3 { font-size: 13px; margin: 0; color: #5d7364; }
   @media (max-width: 700px) { .page-columns { grid-template-columns: minmax(0, 1fr); } }
   section p { color: #263d30; font: 18px/1.75 Georgia, serif; overflow-wrap: anywhere; white-space: pre-wrap; }

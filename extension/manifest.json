@@ -1,7 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Словолупа — карта частотности",
-  "version": "1.4.0",
+  "version": "1.5.0",
+  "message_serialization": "structured_clone",
   "content_security_policy": {
     "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'"
   },
@@ -21,5 +22,9 @@
     "run_at": "document_idle",
     "all_frames": true,
     "match_about_blank": true
+  }, {
+    "matches": ["https://health-diary-rnx.xunirabul.chatgpt.site/*", "http://127.0.0.1/*"],
+    "js": ["health-diary.js"],
+    "run_at": "document_start"
   }]
 }

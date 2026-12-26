@@ -1,5 +1,7 @@
 import { getDocument, GlobalWorkerOptions } from './pdfjs/pdf.min.mjs';
 import { createDjvuReader } from './djvu-reader.mjs';
+import { takeDiaryBook } from './diary-books.mjs';
+import { DEFAULTS, readSettings } from './settings.js';
 GlobalWorkerOptions.workerSrc = new URL('./pdfjs/pdf.worker.min.mjs', import.meta.url).href;
 const input = document.getElementById('file');
 const status = document.getElementById('status');
@@ -203,23 +205,119 @@ function observePreviews(previews) {
   }, { rootMargin: '400px 0px' });
 }
 
+// Untagged PDFs only provide glyph positions. Look for large horizontal gaps
+// on one baseline. Preserve the original runs for lines without a column break.
+function positionedRows(items) {
+  const lines = [];
+  let line, previous;
+  for (const item of items) {
+    if (typeof item.str !== 'string') continue;
+    if (!item.str.trim()) {
+      if (line) line.items.push(item);
+      continue;
+    }
+    const [, , , , x, y] = item.transform;
+    const height = Math.max(previous?.height || 0, item.height, 1);
+    if (!line || Math.abs(y - line.y) > height / 2) {
+      line = { x, y, height, items: [], columns: [{ x, start: 0 }] };
+      lines.push(line);
+    } else if (x - previous.transform[4] - previous.width >= .9 * height) {
+      line.columns.push({ x, start: line.items.length });
+    }
+    line.items.push(item);
+    line.right = x + item.width;
+    previous = item;
+  }
+
+  return lines.flatMap(({ items, columns, x, y, height, right }, index) => {
+    // A compact header can arrive as one run. Only split it if the words
+    // correspond one-to-one to columns on a neighbouring aligned row.
+    const adjacent = [lines[index - 1], lines[index + 1]].find((row) =>
+      row && row.columns.length > columns.length && Math.abs(row.y - y) <= height * 1.6 &&
+      Math.abs(row.x - x) <= height / 2 && Math.abs(row.right - right) <= height * 2);
+    if (columns.length === 1 && !adjacent) return items;
+    const cells = columns.flatMap((column, i) => {
+      const runs = items.slice(column.start, columns[i + 1]?.start);
+      const text = runs.map((item) => item.str).join('').trim();
+      if (!adjacent) return [text];
+      const end = columns[i + 1]?.x ?? right;
+      const count = adjacent.columns.filter(({ x }) => x >= column.x - height / 2 && x < end - height / 2).length;
+      const words = text.split(/\s+/u);
+      return count === words.length ? words : [text];
+    });
+    return cells.length > 1 ? { cells } : items;
+  });
+}
+
+// Tagged PDFs can identify a cell even when the glyphs in adjacent columns
+// touch. One cell may contain several marked spans, including multiple lines.
+function pdfTableRows(items, structure) {
+  if (!structure) return positionedRows(items);
+  const cells = new Map();
+  function visit(node, row, cell) {
+    if (node.role === 'TR') row = { cells: [] };
+    if (row && (node.role === 'TD' || node.role === 'TH')) {
+      cell = { row, index: row.cells.length };
+      row.cells.push('');
+    }
+    if (cell && node.type === 'content') cells.set(node.id, cell);
+    node.children?.forEach((child) => visit(child, row, cell));
+  }
+  visit(structure);
+  if (!cells.size) return items;
+
+  const result = [];
+  const stack = [];
+  const emitted = new Set();
+  for (const item of items) {
+    if (item.type === 'beginMarkedContentProps' || item.type === 'beginMarkedContent') {
+      stack.push(cells.get(item.id) ?? stack.at(-1));
+    } else if (item.type === 'endMarkedContent') {
+      stack.pop();
+    } else if (typeof item.str === 'string') {
+      const cell = stack.at(-1);
+      if (!cell) { result.push(item); continue; }
+      const { row, index } = cell;
+      if (!emitted.has(row) && item.str.trim()) {
+        result.push(row);
+        emitted.add(row);
+      }
+      row.cells[index] += item.str + (item.hasEOL ? ' ' : '');
+    }
+  }
+  return result;
+}
+
 // PDF has positioned glyph runs rather than explicit paragraphs. Keep the
-// document's extraction order and start a paragraph at larger line gaps.
+// document's extraction order. A larger line can be a heading even when
+// there is no extra gap between it and the following paragraph.
 function paragraphs(items) {
   const result = [];
   let text = '', previous;
+  const finish = (larger = false) => {
+    if (text.trim()) result.push({ text: text.trim(), larger });
+    text = '';
+  };
   for (const item of items) {
+    if (item.cells) {
+      finish();
+      result.push(item);
+      previous = null;
+      continue;
+    }
     if (typeof item.str !== 'string') continue;
     if (item.str) {
       if (previous) {
         const [, , , , x, y] = item.transform;
         const [, , , , oldX, oldY] = previous.transform;
         const height = Math.max(item.height, previous.height, 1);
-        if (Math.abs(y - oldY) > 1.6 * height) {
-          if (text.trim()) result.push(text.trim());
-          text = '';
+        const gap = Math.abs(y - oldY);
+        const smaller = Math.min(item.height, previous.height);
+        const sizeChange = gap > height / 2 && smaller > 0 && height >= 1.15 * smaller;
+        if (gap > 1.6 * height || sizeChange) {
+          finish(sizeChange && previous.height > item.height);
         } else if (text && !/\s$/u.test(text) && !/^\s/u.test(item.str) &&
-            (previous.hasEOL || Math.abs(y - oldY) > height / 2 || x - oldX - previous.width > height * .15)) {
+            (previous.hasEOL || gap > height / 2 || x - oldX - previous.width > height * .15)) {
           text += ' ';
         }
       }
@@ -227,8 +325,16 @@ function paragraphs(items) {
       previous = item;
     } else if (item.hasEOL && text && !/\s$/u.test(text)) text += ' ';
   }
-  if (text.trim()) result.push(text.trim());
+  finish();
   return result;
+}
+
+function isBookHeading({ text, larger }) {
+  if (text.length > 180 || !/\p{L}/u.test(text)) return false;
+  if (larger) return true;
+  // Some text layers retain chapter labels but have a uniform font size.
+  return /^(?:глава|часть|раздел|chapter|part|section)\s+(?:\d+|[IVXLCDM]+)(?:$|[\s.:])/iu.test(text)
+    && !/[.!?…]\s+\p{Lu}.*[.!?…]$/u.test(text);
 }
 
 function createPdfReader(buffer) {
@@ -245,10 +351,12 @@ function createPdfReader(buffer) {
       numPages: pdf.numPages,
       async getPage(number) {
         const page = await pdf.getPage(number);
-        const content = await page.getTextContent();
+        const content = await page.getTextContent({ includeMarkedContent: true });
+        const structure = content.items.some((item) => item.type === 'beginMarkedContentProps')
+          ? await page.getStructTree().catch(() => null) : null;
         const { width, height } = page.getViewport({ scale: 1 });
         return {
-          width, height, blocks: paragraphs(content.items),
+          width, height, blocks: paragraphs(pdfTableRows(content.items, structure)),
           render(canvas, scale) {
             const job = page.render({ canvas, viewport: page.getViewport({ scale }) });
             return {
@@ -262,10 +370,8 @@ function createPdfReader(buffer) {
   };
 }
 
-input.addEventListener('change', async () => {
-  const file = input.files[0];
+async function openFile(file) {
   if (!file) return;
-  input.value = '';
   const run = ++generation;
   const old = task;
   task = null;
@@ -318,7 +424,22 @@ input.addEventListener('change', async () => {
       }
       for (const block of blocks) {
         const p = document.createElement('p');
-        p.textContent = block;
+        if (block.cells) {
+          p.setAttribute('role', 'row');
+          for (const value of block.cells) {
+            const cell = document.createElement('span');
+            cell.setAttribute('role', 'cell');
+            cell.textContent = value.trim();
+            if (p.childNodes.length) p.append('\t');
+            p.append(cell);
+          }
+        } else {
+          p.textContent = block.text;
+        }
+        if (!block.cells && isBookHeading(block)) {
+          p.setAttribute('role', 'heading');
+          p.setAttribute('aria-level', '4');
+        }
         text.append(p);
       }
       output.append(section);
@@ -347,5 +468,31 @@ input.addEventListener('change', async () => {
       await failed?.destroy().catch(() => {});
     }
   }
+}
+
+input.addEventListener('change', () => {
+  const file = input.files[0];
+  input.value = '';
+  void openFile(file);
 });
+
+function setOriginalHidden(hidden) {
+  output.classList.toggle('hide-book-original', hidden === true);
+}
+
+setOriginalHidden((await readSettings()).hideBookOriginal);
+globalThis.chrome?.storage?.onChanged.addListener((changes, area) => {
+  if (area === 'local' && changes.hideBookOriginal) {
+    setOriginalHidden(changes.hideBookOriginal.newValue ?? DEFAULTS.hideBookOriginal);
+  }
+});
+
+const diaryToken = location.hash.match(/^#diary-book=([0-9a-f-]{36})$/)?.[1];
+if (diaryToken) {
+  history.replaceState(null, '', location.pathname);
+  status.textContent = 'Открываем книгу из Ежедневника…';
+  const file = await takeDiaryBook(diaryToken).catch(() => undefined);
+  if (file) void openFile(file);
+  else status.textContent = 'Книга недоступна. Откройте её снова в Ежедневнике или выберите файл здесь.';
+}
 input.disabled = false;

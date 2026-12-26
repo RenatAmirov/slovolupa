@@ -20,7 +20,8 @@ function delay(milliseconds, signal) {
 }
 
 function splitForSpeech(text) {
-  const sentences = text.replace(/\s+/gu, ' ').trim().match(/[^.!?…]+[.!?…]*|[.!?…]+/gu) || [];
+  // Keep heading breaks and closing quotes in sync with speechSentenceRanges.
+  const sentences = text.replace(/[^\S\r\n]+/gu, ' ').trim().match(/[^.!?…\r\n]+(?:[.!?…]+[»”’"')\]}]*)?|[.!?…]+/gu) || [];
   const chunks = [];
   for (const sentence of sentences) {
     if (sentence.length > SPEECH_CHUNK_LIMIT) {
@@ -57,7 +58,7 @@ export function createExplanationServer({ extensionId, generate, synthesize }) {
         response.writeHead(200, { 'Content-Type': item.contentType, 'Cache-Control': 'no-store' });
         response.end(item.body);
       } catch (error) {
-        send(502, { error: error.message || 'Не удалось синтезировать речь.' });
+        send(502, { error: error.message || 'Не удалось синтезировать речь.', code: error.code });
       }
       return;
     }
@@ -103,11 +104,11 @@ export function createExplanationServer({ extensionId, generate, synthesize }) {
         return;
       }
       if (typeof voice !== 'string' || !RUSSIAN_VOICES.has(voice)) {
-        send(400, { error: 'Выберите голос из списка SpeechKit.' });
+        send(400, { error: 'Выберите голос из списка.' });
         return;
       }
       if (typeof synthesize !== 'function') {
-        send(503, { error: 'Качественная озвучка не настроена. Перезапустите Start-Explanation.ps1 и укажите ключ Yandex SpeechKit.' });
+        send(503, { error: 'Озвучка не настроена. Перезапустите Start-Explanation.ps1 и укажите ключ для озвучки.' });
         return;
       }
       try {
@@ -141,13 +142,13 @@ export function createExplanationServer({ extensionId, generate, synthesize }) {
       const text = await generate(prompt, AbortSignal.any([abort.signal, AbortSignal.timeout(REQUEST_TIMEOUT_MS)]));
       response.end(JSON.stringify({ text }));
     } catch (error) {
-      if (!response.destroyed) response.end(JSON.stringify({ error: error.message || 'Не удалось получить ответ DarkAPI.' }));
+      if (!response.destroyed) response.end(JSON.stringify({ error: error.message || 'Не удалось получить объяснение.' }));
     }
   });
 }
 
 export async function generateExplanation(apiKey, prompt, signal, model = process.env.DARKAPI_MODEL?.trim(), baseUrl = process.env.DARKAPI_BASE_URL?.trim()) {
-  if (!model || !baseUrl) throw new Error('Укажите Base URL и модель из раздела «Обычный API» в DarkAPI.');
+  if (!model || !baseUrl) throw new Error('Укажите базовый адрес (Base URL) и модель для объяснений.');
   let endpoint;
   try {
     const base = new URL(baseUrl);
@@ -155,7 +156,7 @@ export async function generateExplanation(apiKey, prompt, signal, model = proces
     base.pathname = `${base.pathname.replace(/\/$/u, '')}/chat/completions`;
     endpoint = base.href;
   } catch {
-    throw new Error('Base URL DarkAPI должен начинаться с https://. Скопируйте его из «Быстрого старта».');
+    throw new Error('Базовый адрес (Base URL) должен начинаться с https://. Скопируйте его из «Быстрого старта».');
   }
   const configuredTokens = Number.parseInt(process.env.DARKAPI_MAX_TOKENS, 10);
   const maxTokens = Number.isFinite(configuredTokens) ? Math.min(2500, Math.max(250, configuredTokens)) : 1200;
@@ -178,26 +179,28 @@ export async function generateExplanation(apiKey, prompt, signal, model = proces
   } catch (error) {
     const code = signal.reason?.name || error.cause?.code || error.code || error.name;
     console.error(`DarkAPI request failed: ${code}`);
-    if (code === 'TimeoutError') throw new Error(`DarkAPI не ответил за ${Math.round(REQUEST_TIMEOUT_MS / 1000)} сек. Выберите более быструю модель или сократите выделение.`);
-    if (code === 'AbortError') throw new Error('Запрос к DarkAPI был отменён. Попробуйте снова.');
-    throw new Error(`Не удалось связаться с DarkAPI (${code}). Проверьте подключение.`);
+    if (code === 'TimeoutError') throw new Error(`Сервис объяснений не ответил за ${Math.round(REQUEST_TIMEOUT_MS / 1000)} сек. Выберите более быструю модель или сократите выделение.`);
+    if (code === 'AbortError') throw new Error('Запрос на объяснение отменён. Попробуйте снова.');
+    throw new Error(`Не удалось подключиться к сервису объяснений (${code}). Проверьте подключение.`);
   }
-  if (response.status === 401 || response.status === 403) throw new Error('DarkAPI отклонил ключ. Проверьте полный ключ, баланс и доступ к модели.');
-  if (response.status === 402) throw new Error('В DarkAPI недостаточно токенов. Проверьте баланс в кабинете.');
-  if (response.status === 404) throw new Error(`DarkAPI не нашёл модель ${model}. Скопируйте её точный ID из кабинета.`);
-  if (response.status === 429) throw new Error('DarkAPI временно ограничил запросы. Подождите немного и попробуйте снова.');
-  if (!response.ok) throw new Error(`DarkAPI вернул ошибку ${response.status}. Проверьте Base URL и настройки модели.`);
+  if (response.status === 401 || response.status === 403) throw new Error('Сервис объяснений отклонил ключ. Проверьте ключ, баланс и доступ к модели.');
+  if (response.status === 402) throw new Error('Недостаточно токенов для объяснения. Проверьте баланс в личном кабинете.');
+  if (response.status === 404) throw new Error(`Модель ${model} не найдена. Скопируйте её точный ID из личного кабинета.`);
+  if (response.status === 429) throw new Error('Сервис объяснений временно ограничил запросы. Подождите немного и попробуйте снова.');
+  if (!response.ok) throw new Error(`Сервис объяснений вернул ошибку ${response.status}. Проверьте Base URL и настройки модели.`);
   const result = await response.json();
   const content = result.choices?.[0]?.message?.content;
   const text = (typeof content === 'string' ? content : Array.isArray(content)
     ? content.map((part) => part.text || part.content || '').join('\n') : '').trim();
-  if (!text) throw new Error('DarkAPI не вернул текст объяснения. Попробуйте выделить фрагмент поменьше.');
+  if (!text) throw new Error('Не удалось получить объяснение. Попробуйте выделить фрагмент поменьше.');
   return text;
 }
 
-export async function synthesizeRussianSpeech(apiKey, text, signal, speed = 1.7, voice = process.env.YANDEX_SPEECHKIT_VOICE?.trim() || 'marina') {
-  if (!apiKey) throw new Error('Не задан ключ Yandex SpeechKit. Перезапустите Start-Explanation.ps1 и укажите его.');
-  const selectedSpeed = Number.isFinite(speed) ? Math.min(2, Math.max(.5, speed)) : 1.7;
+const DEFAULT_SPEECH_SPEED = 1.5;
+
+export async function synthesizeRussianSpeech(apiKey, text, signal, speed = DEFAULT_SPEECH_SPEED, voice = process.env.YANDEX_SPEECHKIT_VOICE?.trim() || 'marina') {
+  if (!apiKey) throw new Error('Не задан ключ для озвучки. Перезапустите Start-Explanation.ps1 и укажите его.');
+  const selectedSpeed = Number.isFinite(speed) ? Math.min(2, Math.max(.5, speed)) : DEFAULT_SPEECH_SPEED;
   const parameters = new URLSearchParams({ text, lang: 'ru-RU', voice, speed: selectedSpeed.toFixed(1), format: 'mp3' });
   if (voice === 'marina') parameters.set('emotion', 'friendly');
   let response;
@@ -217,13 +220,17 @@ export async function synthesizeRussianSpeech(apiKey, text, signal, speed = 1.7,
         await delay(500 * (attempt + 1), signal);
         continue;
       }
-      if (code === 'TimeoutError') throw new Error('Yandex SpeechKit не ответил вовремя. Попробуйте ещё раз.');
-      throw new Error(`Не удалось связаться с Yandex SpeechKit (${code}). Проверьте подключение.`);
+      if (code === 'TimeoutError') throw new Error('Сервис озвучки не ответил вовремя. Попробуйте ещё раз.');
+      throw new Error(`Не удалось подключиться к сервису озвучки (${code}). Проверьте подключение.`);
     }
   }
-  if (response.status === 401 || response.status === 403) throw new Error('Yandex SpeechKit отклонил ключ. Проверьте ключ и роль ai.speechkit-tts.user.');
-  if (response.status === 429) throw new Error('Yandex SpeechKit временно ограничил запросы. Попробуйте чуть позже.');
-  if (!response.ok) throw new Error(`Yandex SpeechKit вернул ошибку ${response.status}. Проверьте баланс и настройки ключа.`);
+  if (response.status === 401 || response.status === 403) {
+    const error = new Error('Сервис озвучки отклонил ключ. Проверьте ключ и права на синтез речи.');
+    error.code = 'SPEECH_KEY_REJECTED';
+    throw error;
+  }
+  if (response.status === 429) throw new Error('Сервис озвучки временно ограничил запросы. Попробуйте чуть позже.');
+  if (!response.ok) throw new Error(`Сервис озвучки вернул ошибку ${response.status}. Проверьте баланс и настройки ключа.`);
   return { body: Buffer.from(await response.arrayBuffer()), contentType: response.headers.get('content-type') || 'audio/mpeg' };
 }
 
