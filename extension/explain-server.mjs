@@ -159,7 +159,7 @@ export async function generateExplanation(apiKey, prompt, signal, model = proces
     throw new Error('Базовый адрес (Base URL) должен начинаться с https://. Скопируйте его из «Быстрого старта».');
   }
   const configuredTokens = Number.parseInt(process.env.DARKAPI_MAX_TOKENS, 10);
-  const maxTokens = Number.isFinite(configuredTokens) ? Math.min(2500, Math.max(250, configuredTokens)) : 1200;
+  const maxTokens = Number.isFinite(configuredTokens) ? Math.min(16000, Math.max(250, configuredTokens)) : 6000;
   let response;
   try {
     response = await fetch(endpoint, {
@@ -189,10 +189,24 @@ export async function generateExplanation(apiKey, prompt, signal, model = proces
   if (response.status === 429) throw new Error('Сервис объяснений временно ограничил запросы. Подождите немного и попробуйте снова.');
   if (!response.ok) throw new Error(`Сервис объяснений вернул ошибку ${response.status}. Проверьте Base URL и настройки модели.`);
   const result = await response.json();
-  const content = result.choices?.[0]?.message?.content;
+  const choice = result.choices?.[0];
+  const content = choice?.message?.content;
   const text = (typeof content === 'string' ? content : Array.isArray(content)
-    ? content.map((part) => part.text || part.content || '').join('\n') : '').trim();
-  if (!text) throw new Error('Не удалось получить объяснение. Попробуйте выделить фрагмент поменьше.');
+    ? content.map((part) => part?.text || part?.content || '').join('\n') : '').trim();
+  if (!text) {
+    console.warn('Explanation response has no text', {
+      choices: Array.isArray(result.choices) ? result.choices.length : 0,
+      finishReason: choice?.finish_reason || 'unknown',
+      completionTokens: Number(result.usage?.completion_tokens) || 0,
+    });
+    if (choice?.finish_reason === 'length') {
+      throw new Error('Модель исчерпала лимит ответа до выдачи текста. Увеличьте DARKAPI_MAX_TOKENS в настройках помощника или выберите другую модель.');
+    }
+    if (choice?.message?.refusal || choice?.finish_reason === 'content_filter') {
+      throw new Error('Сервис отказался сформировать объяснение. Попробуйте другой фрагмент.');
+    }
+    throw new Error('Сервис вернул пустой ответ. Проверьте выбранную модель и формат ответа в консоли локального помощника.');
+  }
   return text;
 }
 
