@@ -1,6 +1,7 @@
 import { build } from 'esbuild';
 import { mkdir, copyFile, readFile, writeFile, cp } from 'node:fs/promises';
 import { deflateSync } from 'node:zlib';
+import { buildPdfTextWorker } from './pdf-text-worker.mjs';
 await mkdir('extension/icons', { recursive: true });
 await build({ entryPoints: { content: 'src/content.js', popup: 'src/popup.js', background: 'src/background.js' }, outdir: 'extension', bundle: true, minify: true, target: 'chrome111', legalComments: 'eof', loader: { '.woff2': 'binary' } });
 for (const file of ['explain-server.mjs', 'Start-Explanation.ps1']) await copyFile(`scripts/${file}`, `extension/${file}`);
@@ -29,7 +30,8 @@ await writeFile(`${djvuSource}/README.txt`, [
   'npx esbuild@0.25.12 djvu-worker.mjs --bundle --minify --target=chrome111 --legal-comments=eof --alias:djvujs-dist=./djvujs-dist --alias:pngjs/browser=./pngjs/browser.js --outfile=../djvu-worker.js',
   '',
 ].join('\n'));
-for (const file of ['pdf.min.mjs', 'pdf.worker.min.mjs']) await copyFile(`node_modules/pdfjs-dist/legacy/build/${file}`, `extension/pdfjs/${file}`);
+await copyFile('node_modules/pdfjs-dist/legacy/build/pdf.min.mjs', 'extension/pdfjs/pdf.min.mjs');
+await buildPdfTextWorker();
 await copyFile('node_modules/pdfjs-dist/LICENSE', 'extension/pdfjs/LICENSE');
 for (const directory of ['cmaps', 'standard_fonts', 'wasm', 'iccs']) {
   await cp(`node_modules/pdfjs-dist/${directory}`, `extension/pdfjs/${directory}`, { recursive: true });

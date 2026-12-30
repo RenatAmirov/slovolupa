@@ -29,18 +29,18 @@ const CSS = `
 button { font: inherit; cursor: pointer; border: 0; color: inherit; }
 button:focus-visible, [tabindex]:focus-visible { outline: 2px solid #3c8069; outline-offset: -3px; }
 .header { display: flex; align-items: center; gap: 10px; padding: 16px 18px 10px; flex: 0 0 auto; }
-.header-selection { gap: 8px; padding: 4px 12px; }
-.header-selection .heading { line-height: 1.15; }
-.header-selection .eyebrow { display: block; }
+.header-selection { gap: 8px; padding: 3px 12px; min-height: 36px; border-bottom: 1px solid #e4e9e3; }
+.header-selection .heading { display: flex; align-items: baseline; flex-wrap: wrap; gap: 2px 8px; line-height: 1.2; }
+.header-selection .logo, .header-selection .close { flex: 0 0 28px; width: 28px; height: 28px; }
 .logo { width: 30px; height: 30px; display: flex; gap: 3px; align-items: end; justify-content: center; padding: 7px; background: #174b3e; border-radius: 9px; }
 .logo i { display: block; width: 4px; background: #d4efd7; border-radius: 1px; height: 8px; }
 .logo i:nth-child(2) { height: 17px; } .logo i:nth-child(3) { height: 12px; }
 .heading { flex: 1; min-width: 0; } .heading strong { display: block; font-size: 14px; letter-spacing: -.2px; } .eyebrow { font-size: 10px; letter-spacing: 1px; text-transform: uppercase; color: #73857b; }
 .close { width: 30px; height: 30px; border-radius: 8px; background: transparent; font-size: 22px; line-height: 1; color: #6f7f77; } .close:hover { background: #eaf0eb; }
 .summary { display: flex; flex-wrap: wrap; gap: 6px; padding: 0 18px 12px; } .pill { padding: 3px 8px; background: #edf2ed; color: #52665b; border-radius: 5px; font-size: 11px; }
-.summary-bottom { flex: 0 0 auto; padding: 8px 18px; border-top: 1px solid #e4e9e3; }
+.summary-bottom { flex: 0 0 auto; padding: 5px 12px; border-top: 0; }
 .tabs { padding: 0 18px; display: flex; flex-wrap: wrap; gap: 0 18px; border-bottom: 1px solid #e4e9e3; flex: 0 0 auto; } .tab { padding: 8px 0; background: transparent; font-size: 12px; border-bottom: 2px solid transparent; color: #78877d; } .tab[aria-selected=true] { border-color: #26654c; color: #20573f; font-weight: 650; }
-.tabs-bottom { border-top: 1px solid #e4e9e3; border-bottom: 0; }
+.tabs-bottom { margin-top: auto; padding: 0 12px; border-top: 1px solid #e4e9e3; border-bottom: 0; }
 .tabs-bottom + .summary-bottom { border-top: 0; }
 .body { position: relative; padding: 18px; min-height: 0; overflow: auto; overscroll-behavior: contain; flex: 1 1 auto; scrollbar-width: thin; }
 .legend { display: flex; flex-wrap: wrap; gap: 10px; font-size: 10px; color: #75847b; margin-bottom: 14px; align-items: center; } .legend b { font-size: 14px; color: #255c43; } .water-toggle { margin-left: auto; border-radius: 5px; background: #eaf0e9; padding: 4px 8px; font-size: 10px; } .water-toggle[aria-pressed=true] { background: #f9e9cd; color: #8b5b17; }
@@ -250,10 +250,11 @@ function textOffsetAtPoint(root, x, y) {
 }
 
 export class Lens {
-  constructor({ onClose, onWaterChange, getAudience = () => DEFAULTS.audience }) {
+  constructor({ onClose, onWaterChange, getAudience = () => DEFAULTS.audience, getExamples = () => DEFAULTS }) {
     this.onClose = onClose;
     this.onWaterChange = onWaterChange;
     this.getAudience = getAudience;
+    this.getExamples = getExamples;
     this.host = el('word-lens-overlay');
     this.host.id = 'word-lens-overlay';
     this.shadow = this.host.attachShadow({ mode: 'open' });
@@ -282,12 +283,15 @@ export class Lens {
 
   showExplanation(automatic = false) {
     const audience = this.getAudience();
-    if (this.explanationOpen && this.explanationDialog.dataset.audience === audience) return;
+    const examples = this.getExamples();
+    const settingsKey = JSON.stringify([audience, examples]);
+    if (this.explanationOpen && this.explanationDialog.dataset.settingsKey === settingsKey) return;
     this.closeExplanation?.();
-    const prompt = explanationPrompt(this.result.text, audience);
+    const prompt = explanationPrompt(this.result.text, audience, examples);
     const original = prompt === null;
     const dialog = el('dialog', 'explanation');
     dialog.dataset.audience = audience;
+    dialog.dataset.settingsKey = settingsKey;
     dialog.setAttribute('aria-labelledby', 'explanation-title');
     const title = el('h2', '', 'Аудитория');
     title.id = 'explanation-title';
@@ -798,8 +802,10 @@ export class Lens {
       header.classList.add('header-selection');
       tabs.classList.add('tabs-bottom');
       summary.classList.add('summary-bottom');
-      this.panel.append(header, body, tabs, summary, footer);
+      this.panel.classList.add('selection-panel');
+      this.panel.append(header, body, tabs, summary);
     } else {
+      this.panel.classList.remove('selection-panel');
       this.panel.append(header, summary, tabs, body, footer);
     }
   }

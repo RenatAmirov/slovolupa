@@ -15,6 +15,7 @@ async function start() {
   const lens = new Lens({
     onClose: dismiss,
     getAudience: () => settings.audience,
+    getExamples: () => ({ includeExamples: settings.includeExamples, exampleAreas: settings.exampleAreas }),
     onWaterChange: (value) => {
       settings.highlightWater = value;
       try { chrome.storage.local.set({ highlightWater: value }); } catch { /* Standalone demo. */ }
